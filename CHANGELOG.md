@@ -83,6 +83,10 @@ Removed, or Security; do not use this file as a commit-by-commit log.
 
 ### Fixed
 
+- A particle right after a reviewed title inside a longer title is no longer
+  capitalized: `『幻想郷』の夜` is now `『Gensoukyou』no Yoru`, not
+  `『Gensoukyou』No Yoru`.
+
 - A short reviewed loanword spelling no longer replaces hiragana words that
   only share its sound: `いいすね` (an adjective plus a colloquial ending)
   was romanized `Ys ne`. Split kana spellings of the word itself, such as

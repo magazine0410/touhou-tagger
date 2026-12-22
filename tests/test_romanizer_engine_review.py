@@ -134,6 +134,20 @@ class BaseEngineIntegrationTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(r.to_romaji(source, use_overrides=False), expected)
 
+    def test_particle_is_capitalized_only_at_the_start_of_the_whole_title(self):
+        # Reviewed titles and aliases split the text into fragments; only the
+        # fragment that opens the title may capitalize a leading particle.
+        cases = {
+            '『夢』の夜': '『REVIEWED』no Yoru', '夢 の夜': 'REVIEWED no Yoru',
+            '夜(星)': 'Yoru(no Asa)', '星': 'No Asa',
+            'の(夢)': 'No(REVIEWED)', '『の夜』 夢': '『No Yoru』 REVIEWED',
+        }
+        with patch.multiple(r, _TITLE_OVERRIDES={'夢': 'REVIEWED'},
+                            _TITLE_SPELLING_ALIASES={'星': 'の朝'}):
+            for source, expected in cases.items():
+                with self.subTest(source=source):
+                    self.assertEqual(r.to_romaji(source), expected)
+
     def test_hour_and_ordinal_counter_morphology(self):
         for source, expected in {
             '8番目の路地': 'Hachibanme no Roji',
