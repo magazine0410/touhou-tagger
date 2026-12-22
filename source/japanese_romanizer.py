@@ -2140,7 +2140,7 @@ def to_romaji(text: str, *, use_overrides: bool = True,
         for start, end, value, is_romaji in sorted(spans):
             result.append(_romanize_fragment(text[offset:start], use_overrides=use_overrides,
                                              restore_loanwords=restore_loanwords,
-                                             report=report))
+                                             report=report, first=_no_word_yet(result)))
             # Alias targets are Japanese text, not another alias lookup;
             # this prevents cycles in an edited companion data file.
             if is_romaji:
@@ -2150,11 +2150,12 @@ def to_romaji(text: str, *, use_overrides: bool = True,
                                    "reading": "", "source": "title", "flags": []})
             else:
                 result.append(_romanize_alias_target(
-                    value, restore_loanwords=restore_loanwords, report=report))
+                    value, restore_loanwords=restore_loanwords, report=report,
+                    first=_no_word_yet(result)))
             offset = end
         result.append(_romanize_fragment(text[offset:], use_overrides=use_overrides,
                                          restore_loanwords=restore_loanwords,
-                                         report=report))
+                                         report=report, first=_no_word_yet(result)))
         return "".join(result)
     return _japanese_text_to_romaji(text, use_overrides=use_overrides,
                                     restore_loanwords=restore_loanwords,
@@ -2215,20 +2216,25 @@ def explain_romaji(text: str, *, use_overrides: bool = True,
     return {"romaji": romaji, "words": report, "review": _review_reasons(report)}
 
 
+def _no_word_yet(parts: list[str]) -> bool:
+    """Whether the next fragment still opens the title."""
+    return not any(ch.isalnum() for part in parts for ch in part)
+
+
 def _romanize_fragment(text: str, *, use_overrides: bool = True,
                        restore_loanwords: bool = True,
-                       report: list[dict] | None = None) -> str:
+                       report: list[dict] | None = None, first: bool = True) -> str:
     if not text.strip():
         return text
     start = len(text) - len(text.lstrip())
     end = len(text.rstrip())
     return text[:start] + _japanese_text_to_romaji(
         text[start:end], use_overrides=use_overrides,
-        restore_loanwords=restore_loanwords, report=report) + text[end:]
+        restore_loanwords=restore_loanwords, report=report, first=first) + text[end:]
 
 
 def _romanize_alias_target(text: str, *, restore_loanwords: bool = True,
-                           report: list[dict] | None = None) -> str:
+                           report: list[dict] | None = None, first: bool = True) -> str:
     if text in _TITLE_OVERRIDES:
         if report is not None:
             report.append({"written": text, "romaji": _TITLE_OVERRIDES[text],
@@ -2239,10 +2245,11 @@ def _romanize_alias_target(text: str, *, restore_loanwords: bool = True,
     for start, end, value, _ in sorted([*_masking_circle_spans(text), *_decoration_spans(text)]):
         result.extend((_romanize_fragment(text[offset:start],
                                            restore_loanwords=restore_loanwords,
-                                           report=report), value))
+                                           report=report,
+                                           first=first and _no_word_yet(result)), value))
         offset = end
     result.append(_romanize_fragment(text[offset:], restore_loanwords=restore_loanwords,
-                                     report=report))
+                                     report=report, first=first and _no_word_yet(result)))
     return "".join(result)
 
 
@@ -2288,17 +2295,18 @@ def _dash_long_vowel_marks(text: str) -> str:
 
 def _japanese_text_to_romaji(text: str, *, use_overrides: bool = True,
                              restore_loanwords: bool = True,
-                             report: list[dict] | None = None) -> str:
+                             report: list[dict] | None = None, first: bool = True) -> str:
     """Preserve delimiters; separate only adjoining Latin/romanized words.
 
     The old asymmetric punctuation rule inserted spaces inside brackets and
     before exclamation marks, but glued Japanese→Latin transitions inside
     a title (e.g. とAD).  Apply the same boundary rule to every fragment.
+    ``first`` is False when ``text`` continues a title that already has a
+    word, so a leading particle stays lowercase.
     """
     text = _dash_long_vowel_marks(text)
     result_parts: list[str] = []
     last_end = 0
-    first = True
 
     def append(fragment: str) -> None:
         if not fragment:
