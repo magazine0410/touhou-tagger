@@ -157,6 +157,8 @@ show_all_details() {
   mecab-python3 \\
   unidic         > Romanise Japanese titles into the "titlesort" tag
   pykakasi      /  (UniDic is a dictionary downloaded after install).
+  pypinyin, jieba  Generate offline Mandarin Pinyin sort keys with
+  and OpenCC       word spacing and traditional character support.
 
 These install into a local ".venv" folder inside the project; your
 system Python is not modified.

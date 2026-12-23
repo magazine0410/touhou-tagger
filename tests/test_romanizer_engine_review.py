@@ -50,6 +50,71 @@ class KanaPhoneticTests(unittest.TestCase):
                     text, first_in_title=True, use_overrides=False), expected)
 
 
+class KanjiCompoundTests(unittest.TestCase):
+    def test_only_unchanged_unprotected_affix_splits_are_candidates(self):
+        prefix = r._Token('新', '新', 'シン', '接頭辞', '*', '漢', 'シン', 0, 1)
+        moon = r._Token('月', '月', 'ガツ', '名詞', '普通名詞', '漢', 'ガツ', 1, 2)
+        for left, right, protected in (
+            (replace(prefix, pos='名詞'), moon, set()),
+            (prefix, replace(moon, sub_pos='固有名詞'), set()),
+            (prefix, replace(moon, sub_pos='数詞'), set()),
+            (replace(prefix, surface='親'), moon, set()),
+            (prefix, moon, {1}),
+        ):
+            with self.subTest(left=left, right=right, protected=protected), \
+                    patch.object(r, 'PYKAKASI_AVAILABLE', True), \
+                    patch.object(r, '_compound_noun') as lookup:
+                self.assertIsNone(r._kanji_compound_at('新月', [left, right], 0, protected))
+                lookup.assert_not_called()
+
+
+@unittest.skipUnless(r._MECAB_DICTIONARY == 'unidic' and r.PYKAKASI_AVAILABLE,
+                     'Split readings depend on full UniDic and pykakasi')
+class KanjiCompoundIntegrationTests(unittest.TestCase):
+    def test_compounds_are_single_dictionary_words_in_both_paths(self):
+        for text, expected, written, reading in (
+            ('三日月の夜', 'Mikazuki no Yoru', '三日月', 'ミカヅキ'),
+            ('新月', 'Shingetsu', '新月', 'シンゲツ'),
+            ('月下美人', 'Gekka Bijin', '月下', 'ゲッカ'),
+            ('御神火祭', 'Gojinkasai', '御神火', 'ゴジンカ'),
+            ('曲目', 'Kyokumoku', '曲目', 'キョクモク'),
+            ('小部屋', 'Kobeya', '小部屋', 'コベヤ'),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(r.to_romaji(text, use_overrides=False), expected)
+                report = r.explain_romaji(text, use_overrides=False)
+                self.assertEqual(report['romaji'], expected)
+                first = report['words'][0]
+                self.assertEqual((first['written'], first['reading'], first['source']),
+                                 (written, reading, 'dictionary'))
+
+    def test_ambiguous_names_numbers_and_internal_boundaries_keep_the_parse(self):
+        for text in ('四月一日', '九十九', '一二三', '九重', '三日三晩', '五十六回目',
+                     '夢想天生', '来夢', '月日', '禁忌月下', '第二期月取飛翔', '新・月'):
+            with self.subTest(text=text):
+                with patch.object(r, 'PYKAKASI_AVAILABLE', False):
+                    original = r.explain_romaji(text, use_overrides=False)
+                self.assertEqual(r.explain_romaji(text, use_overrides=False), original)
+
+    def test_reviewed_spans_win_even_when_they_overlap_only_part_of_a_compound(self):
+        with patch.object(r, '_PHRASE_OVERRIDES', {('新',): 'Reviewed'}):
+            self.assertEqual(r.to_romaji('新月'), 'Reviewed Gatsu')
+        with patch.object(r, '_LOANWORDS_MAP', {'reisen': 'Reviewed'}):
+            self.assertEqual(r.to_romaji('御霊遷'), 'Go Reviewed')
+
+    def test_requires_matching_whole_entries_and_available_dictionaries(self):
+        for converted in ([], [{'orig': '新', 'kana': 'シンゲツ'}],
+                          [{'orig': '新', 'kana': 'シン'}, {'orig': '月', 'kana': 'ゲツ'}],
+                          [{'orig': '新月', 'kana': 'ツキ'}]):
+            with self.subTest(converted=converted), \
+                    patch.object(r._kks, 'convert', return_value=converted):
+                self.assertEqual(r.to_romaji('新月', use_overrides=False), 'Shingatsu')
+        with patch.multiple(r, PYKAKASI_AVAILABLE=False, _kks=None):
+            self.assertEqual(r.to_romaji('新月', use_overrides=False), 'Shingatsu')
+        with patch.object(r.MeCab, 'Lattice', side_effect=RuntimeError):
+            self.assertEqual(r.to_romaji('新月', use_overrides=False), 'Shingatsu')
+
+
 @unittest.skipUnless(r.MECAB_AVAILABLE, 'MeCab/UniDic required')
 class BaseEngineIntegrationTests(unittest.TestCase):
     def test_no_data_mode_is_local_and_bypasses_all_replacement_tiers(self):
@@ -148,6 +213,93 @@ class BaseEngineIntegrationTests(unittest.TestCase):
                 with self.subTest(source=source):
                     self.assertEqual(r.to_romaji(source), expected)
 
+    def test_middle_dot_at_reviewed_and_masked_boundaries(self):
+        cases = {
+            '夢・夜': 'Yume Yoru', '夜・夢': 'Yoru Yume', '夢・星': 'Yume Star',
+            '夢・・星': 'Yume Star', '夢･2': 'Yume 2', '2・夢': '2 Yume',
+            '夢・(夜)': 'Yume(Yoru)', '夢 ・ 夜': 'Yume Yoru',
+            'ぬ〇・夜': 'Nu〇 Yoru', 'ぬ〇ぬ': 'Nu〇Nu', '空': 'Nu〇 Yoru',
+        }
+        with patch.multiple(r, _TITLE_OVERRIDES={'夢': 'Yume', '星': 'Star'},
+                            _TITLE_SPELLING_ALIASES={'空': 'ぬ〇・夜'}):
+            for source, expected in cases.items():
+                with self.subTest(source=source):
+                    self.assertEqual(r.to_romaji(source), expected)
+        self.assertEqual(r.to_romaji('ぬ〇・夜', use_overrides=False), 'Nu〇 Yoru')
+
+    def test_title_initial_affix_needs_an_independent_noun_reading(self):
+        for source, expected in {
+            '風の歌': 'Kaze no Uta', '風に乗って': 'Kaze ni Notte',
+            '風になる': 'Kaze ni Naru', '鏡の中': 'Kagami no Naka',
+            '城の中': 'Shiro no Naka', '鬼と人': 'Oni to Hito', '愛': 'Ai',
+            '風神少女': 'Fuujin Shoujo', '東方風': 'Touhoufuu',
+        }.items():
+            with self.subTest(source=source):
+                self.assertEqual(r.to_romaji(source, use_overrides=False), expected)
+        # Full and Lite choose different readings here. In either dictionary,
+        # a noninitial suffix, a bound form or a dotted compound must survive.
+        for source in ('JAZZ風', '様', '達', '弾・幕・決・壊'):
+            with self.subTest(source=source):
+                with patch.object(r, '_repair_initial_affix', side_effect=lambda tokens: tokens):
+                    unchanged = r.to_romaji(source, use_overrides=False)
+                self.assertEqual(r.to_romaji(source, use_overrides=False), unchanged)
+
+    def test_nani_pronoun_and_contractions(self):
+        for source, expected in {
+            '何': 'Nani', '何を想う': 'Nani o Omou', '何もない': 'Nani mo Nai',
+            '何が': 'Nani ga', '何より': 'Nani yori', '何か': 'Nani ka',
+            '何してる': 'Nani Shiteru', '何の': 'Nan no', '何で': 'Nan de',
+            '何って': 'Nan tte', '何とか': 'Nan to ka', '何だろう': 'Nan Darou',
+            '何ですか': 'Nan Desu ka', '何度': 'Nan Do', '何処': 'Doko', '何ぞ': 'Nan zo',
+        }.items():
+            with self.subTest(source=source):
+                self.assertEqual(r.to_romaji(source, use_overrides=False), expected)
+
+    def test_dates_and_durations(self):
+        for source, expected in {
+            '4月1日': 'Shigatsu Tsuitachi', '7月7日': 'Shichigatsu Nanoka',
+            '7月24日': 'Shichigatsu Nijuuyokka', '9月19日': 'Kugatsu Juukunichi',
+            '14日': 'Juuyokka', '17日': 'Juushichinichi', '20日': 'Hatsuka',
+            '一日目': 'Ichinichime', '1日目': 'Ichinichime', '3日目': 'Mikkame',
+            '一日の終わり': 'Ichinichi no Owari', '一日中': 'Ichinichijuu',
+            '1日の終わり': 'Ichinichi no Owari', '1月1日の朝': 'Ichigatsu Tsuitachi no Asa',
+            '一日間': 'Ichinichikan', '7日間': 'Nanokakan', '1週間': 'Isshuukan',
+            '1ヵ月': 'Ikkagetsu', '一ケ月': 'Ikkagetsu', '二泊三日': 'Nihaku Mikka',
+        }.items():
+            with self.subTest(source=source):
+                self.assertEqual(r.to_romaji(source, use_overrides=False), expected)
+
+    def test_clock_minutes_and_other_readings_of_fun(self):
+        for source, expected in {
+            '零時': 'Reiji', '4時': 'Yoji', '7時': 'Shichiji', '9時': 'Kuji',
+            '23時55分の': 'Nijuusanji Gojuugofun no', '1分': 'Ippun',
+            '4分': 'Yonpun', '6分': 'Roppun', '10分': 'Juppun', '一分間': 'Ippunkan',
+            '三分の一': 'Sanbun no Ichi', '3分の1': '3 Bun no 1', '十分に': 'Juubun ni',
+            'その時十分に考えた': 'Sono Toki Juubun ni Kangaeta', '九時十分': 'Kuji Juppun',
+            '五分五分': 'Gobu Gobu', '八分咲き': 'Hachibuzaki', '六分咲': 'Rokubuzaki',
+            '四分音符': 'Shibu Onpu', '8分音符': 'Hachibu Onpu',
+            '一生に一度': 'Isshou ni Ichido', '一歩': 'Ippo', '3歩': 'Sanpo',
+            '一発': 'Ippatsu', '3発': 'Sanpatsu', '6泊': 'Roppaku', 'ろっぐ': 'Roggu',
+        }.items():
+            with self.subTest(source=source):
+                self.assertEqual(r.to_romaji(source, use_overrides=False), expected)
+
+    def test_reading_repairs_respect_reviewed_phrases_and_explain_the_output(self):
+        with patch.object(r, '_PHRASE_OVERRIDES', {
+                ('風',): 'WIND', ('何',): 'WHAT', ('一', '度'): 'ONCE'}):
+            self.assertEqual(r.to_romaji('風の歌'), 'WIND no Uta')
+            self.assertEqual(r.to_romaji('何か'), 'WHAT ka')
+            self.assertEqual(r.to_romaji('一度'), 'ONCE')
+        for source, reading, origin in [
+            ('風の歌', 'カゼ', 'dictionary'), ('何を', 'ナニ', 'dictionary'),
+            ('3分間', 'サンプンカン', 'counter'), ('24日', 'ニジュウヨッカ', 'counter'),
+        ]:
+            with self.subTest(source=source):
+                report = r.explain_romaji(source, use_overrides=False)
+                self.assertEqual(report['romaji'], r.to_romaji(source, use_overrides=False))
+                first = report['words'][0]
+                self.assertEqual((first['reading'], first['source']), (reading, origin))
+
     def test_hour_and_ordinal_counter_morphology(self):
         for source, expected in {
             '8番目の路地': 'Hachibanme no Roji',
@@ -206,7 +358,7 @@ class BaseEngineIntegrationTests(unittest.TestCase):
             'イントゥ・バックドア': 'Into Backdoor',
             'サロン・ド・アノニマス': 'Salon Do Anonimasu',
             '雲居一輪': 'Ungo Ichirin', '十輪': 'Juurin', '一本': 'Ippon',
-            '3分間': '3 Funkan', '3つ': 'Mittsu', '三つ': 'Mittsu',
+            '3分間': 'Sanpunkan', '3つ': 'Mittsu', '三つ': 'Mittsu',
             '3つ目': 'Mittsume', '10つ': '10 Tsu', '3秒': '3 Byou',
         }
         with patch.multiple(r, _TITLE_OVERRIDES={}, _TITLE_SPELLING_ALIASES={},
@@ -215,9 +367,93 @@ class BaseEngineIntegrationTests(unittest.TestCase):
                 with self.subTest(source=source):
                     self.assertEqual(r.to_romaji(source), expected)
         for source, expected in {'ヘカーティア・ラピスラズリ': 'Hekaatia Rapisurazuri',
-                                 '雲居一輪': 'Ungo Ichirin', '3分間': '3 Funkan'}.items():
+                                 '雲居一輪': 'Ungo Ichirin', '3分間': 'Sanpunkan'}.items():
             with self.subTest(source=source):
                 self.assertEqual(r.to_romaji(source, use_overrides=False), expected)
+
+
+@unittest.skipUnless(r.MECAB_AVAILABLE, 'MeCab/UniDic required')
+class ContextualReadingTests(unittest.TestCase):
+    def assert_readings(self, cases):
+        for title, expected in cases.items():
+            with self.subTest(title=title):
+                self.assertEqual(r.to_romaji(title, use_overrides=False), expected)
+
+    def test_multi_kana_endings_and_borrowed_tail(self):
+        self.assert_readings({
+            '美シイ': 'Utsukushii', '消エナイ': 'Kienai', '忘レナイ': 'Wasurenai',
+            '夢ハ終ワラナイ': 'Yume wa Owaranai', '君ノ声ガ聞コエル': 'Kimi no Koe ga Kikoeru',
+            '愛シテル': 'Aishiteru', '花ハ咲イタ': 'Hana wa Saita',
+            '生キル': 'Ikiru', '壊レタ': 'Kowareta', '麗シキ歌': 'Uruwashiki Uta',
+            '封ジラレシ妖怪': 'Fuujirareshi Youkai', '染マリシ幻空': 'Somarishi Maboroshi Sora',
+            '落トシテモ': 'Otoshite mo', '斬レヌパラドックス': 'Kirenu Paradox',
+        })
+        self.assertEqual(r.to_romaji('斬レヌパラドックス', use_overrides=False,
+                                     restore_loanwords=False), 'Kirenu Paradokkusu')
+
+    def test_katakana_endings_preserve_nouns_and_script_boundaries(self):
+        for title in ('白イルカ', '白イルカショー', '赤イカリング', '狂イザヨイ',
+                      '東方アレンジ', '幻想ノスタルジア', '夏ノ恋ウタ', '恋イロ',
+                      '奏セレナデス', '明セレナデス', '唄ハナ', '唄オルゴール', '一ヶ月', '愛・シテル'):
+            with self.subTest(title=title):
+                self.assertEqual(r._normalize_katakana_endings(
+                    title, title, use_overrides=False), title)
+        self.assert_readings({'恋イロ': 'Koi Iro', '恋ウタ': 'Koi Uta',
+                              '唄オルゴール': 'Uta Orgel', '白イルカ': 'Shiro Iruka'})
+
+    def test_historical_kana_and_lexical_wa(self):
+        self.assert_readings({
+            '思ひ出': 'Omoide', '思ふ': 'Omou', '想ひ': 'Omoi', '誓ふ': 'Chikau',
+            '思へば': 'Omoeba', '思はぬ': 'Omowanu', '匂へど': 'Nioe do',
+            'あるいは': 'Aruiwa', 'もしくは': 'Moshikuwa', 'こんにちは': 'Konnichiwa',
+            '東方': 'Touhou', '霊夢': 'Reimu', 'ヴァンパイア': 'Vanpaia', 'いろは': 'Iroha',
+            'キミヘ': 'Kimi e', 'キミヘノ手紙': 'Kimi e no Tegami',
+            'ハとヘ': 'Ha to He', 'キミ・ヘ': 'Kimi He',
+        })
+        # A spurious verb ending in a phonetic borrowing must stay literal.
+        for title in ('うみいろふぃるむ', 'せんじょーがでっどらいんらいふ'):
+            with self.subTest(title=title):
+                self.assertEqual(''.join(t.reading for t in r._read_tokens(title)),
+                                 r._to_katakana(title))
+        with patch.multiple(r, _TITLE_OVERRIDES={}, _TITLE_SPELLING_ALIASES={},
+                            _PHRASE_OVERRIDES={}, _LOANWORDS_MAP={'raifu': 'Life'}):
+            self.assertTrue(r.to_romaji('せんじょーのよーちえんらいふ').lower().endswith('life'))
+
+    def test_short_hiragana_title_and_genuine_particles(self):
+        self.assert_readings({
+            'はしれ': 'Hashire', 'はしれメロス': 'Hashire Melos', 'はね': 'Hane',
+            'せかい': 'Sekai', 'はるか': 'Haruka', 'ねこ': 'Neko', 'にわ': 'Niwa',
+            'だから': 'Dakara', 'かも': 'Ka mo', '夢はね': 'Yume wa ne',
+            'せかいのおわり': 'Sekai no Owari', 'きみへ': 'Kimi e',
+        })
+
+    def test_common_noun_without_an_unwritten_no(self):
+        self.assert_readings({
+            '叢雲': 'Murakumo', '竹取': 'Taketori', '常世': 'Tokoyo',
+            '竹取の翁': 'Taketori no Okina', '竹取飛翔': 'Taketori Hishou',
+        })
+        # Lite gives 華 a different reading. Check the word in question.
+        words = r.explain_romaji('月に叢雲華に風', use_overrides=False)['words']
+        self.assertEqual([w['reading'] for w in words if w['written'] == '叢雲'], ['ムラクモ'])
+
+    def test_repairs_preserve_reviewed_text_and_report_original_spans(self):
+        with patch.multiple(r, _TITLE_OVERRIDES={}, _TITLE_SPELLING_ALIASES={},
+                            _LOANWORDS_MAP={}, _PHRASE_OVERRIDES={
+                                ('斬レヌ',): 'REVIEWED', ('はし',): 'HASHI',
+                                ('思ひ出',): 'Memory', ('叢雲',): 'NAME'}):
+            self.assertEqual(r.to_romaji('斬レヌパラドックス'), 'REVIEWED Paradox')
+            self.assertEqual(r.to_romaji('はしれ'), 'HASHI Re')
+            self.assertEqual(r.to_romaji('思ひ出'), 'Memory')
+            self.assertEqual(r.to_romaji('叢雲'), 'NAME')
+        for title, written, reading in [
+                ('斬レヌパラドックス', '斬レ', 'キレ'), ('はしれメロス', 'はしれ', 'ハシレ'),
+                ('思ひ出', '思ひ出', 'オモイデ'), ('竹取の翁', '竹取', 'タケトリ')]:
+            with self.subTest(title=title):
+                report = r.explain_romaji(title, use_overrides=False)
+                self.assertEqual(report['romaji'], r.to_romaji(title, use_overrides=False))
+                self.assertEqual(''.join(w['written'] for w in report['words']), title)
+                first = report['words'][0]
+                self.assertEqual((first['written'], first['reading']), (written, reading))
 
 
 def _place_name(surface, reading):
@@ -230,6 +466,17 @@ def _place_name(surface, reading):
 
 
 class ReviewFixTests(unittest.TestCase):
+    def test_unwritten_no_requires_exact_common_noun_evidence(self):
+        for written, pos, lemma, expected in [
+                ('叢雲', '普通名詞', 'ムラクモ', 'ムラクモ'),
+                ('叢雲', '固有名詞', 'ムラクモ', 'ムラクモノ'),
+                ('叢雲', '普通名詞', 'ムラ', 'ムラクモノ'),
+                ('叢雲の', '普通名詞', 'ムラクモ', 'ムラクモノ')]:
+            feature = _feature(written, 'ムラクモノ', sub_pos=pos, lemma=lemma)
+            with self.subTest(written=written, pos=pos, lemma=lemma), patch.object(
+                    r, '_mecab', _FakeMeCab({written: [(written, feature)]})):
+                self.assertEqual(r._read_tokens(written)[0].reading, expected)
+
     """2026-10 engine review fixes, checked against hand-built dictionary rows."""
 
     def setUp(self):
@@ -357,6 +604,7 @@ class ReviewFixTests(unittest.TestCase):
             ([ichi, ('体', _feature('体', 'タイ', '接尾辞', '名詞的', goshu='漢'))], 'Ittai'),
             ([ichi, ('遍', _feature('遍', 'ペン', '接尾辞', '名詞的', goshu='漢'))], 'Ippen'),
             ([ichi, ('斉', _feature('斉', 'セイ', '接尾辞', '名詞的', goshu='漢'))], 'Issei'),
+            ([ichi, ('秒', _feature('秒', 'ビョウ', '接尾辞', '名詞的', goshu='漢'))], 'Ichibyou'),
             ([ichi], 'Ichi'),
             # Only numerals are repaired; a verb's っ-stem is correct as is.
             ([('行っ', _feature('行っ', 'イッ', '動詞', '一般', lemma='イク',
@@ -373,11 +621,13 @@ class ReviewFixTests(unittest.TestCase):
         tsu = ('つ', _feature('つ', 'ツ', '接尾辞', '名詞的'))
         cases = [
             ([digits('3'), ('分間', _feature('分間', 'プンカン', lemma='フンカン', goshu='漢'))],
-             '3 Funkan'),
-            ([digits('3'), ('分', _feature('分', 'プン', lemma='フン', goshu='漢'))], '3 Fun'),
+             'Sanpunkan'),
+            ([digits('03'), ('分間', _feature('分間', 'プンカン', lemma='フンカン', goshu='漢'))],
+             '03 Funkan'),
+            ([digits('3'), ('分', _feature('分', 'プン', lemma='フン', goshu='漢'))], 'Sanpun'),
             ([digits('3'), tsu], 'Mittsu'),
             ([digits('10'), tsu], '10 Tsu'),
-            ([digits('3'), ('日', _feature('日', 'カ', '接尾辞', '名詞的'))], '3 Ka'),
+            ([digits('3'), ('日', _feature('日', 'カ', '接尾辞', '名詞的'))], 'Mikka'),
             ([digits('3'), ('本', _feature('本', 'ポン', '接尾辞', '名詞的', lemma='ホン',
                                         goshu='漢'))], 'Sanbon'),
             ([digits('3'), tsu, ('目', _feature('目', 'メ', '接尾辞', '名詞的'))], 'Mittsume'),

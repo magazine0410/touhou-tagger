@@ -46,6 +46,7 @@ dependencies; for them, check [Installing](#installing) and [DEPENDENCIES.md](do
 - basic tag editing capability for small, manual fixes for specific tags
 - statistics to view details related to your collection
 - automatic romanization of Japanese titles (into the `titlesort` tag field, original title fields are left intact), plus a specific romanization tab
+- optional Mandarin Pinyin sort keys for Chinese titles in the Romanise tab
 - ability to split large .flac files into separate songs using a .cue file; mainly useful if your player doesn't support separate songs using .cue files
 
 ## Installing
@@ -116,6 +117,10 @@ Optional features need additional dependencies:
   dictionary is missing, the smaller `unidic-lite` one is used when it is
   installed (`python -m pip install unidic-lite`, no download step); see
   [DEPENDENCIES.md](docs/DEPENDENCIES.md#romanisation-dictionary)
+- For offline Mandarin Pinyin, run `python -m pip install -r requirements/chinese.txt`.
+  Select **Chinese only (Pinyin)** and **Dry run** on the Romanise tab.
+  To preview replacements for existing sort keys, also select **Force overwrite
+  existing titlesort**. Locked tags are always preserved.
 - CUE-based FLAC splitting: install FFmpeg and FLAC (including `metaflac`)
   through your operating system's package manager:
   **Fedora:** `sudo dnf install ffmpeg flac` (you may need to install full ffmpeg from the [RPM Fusion](https://rpmfusion.org/) repo)
@@ -211,7 +216,14 @@ wiki has no credit for is left alone — forcing overwrites, it never clears.
 - Statistics treats a track as tagged only when its `grouping` exactly and case-sensitively matches a canonical theme name; hand-edited near-matches appear untagged.
 - Certain symbols like & must be entered manually into the wiki slug field.
 - Themes are only visible within players that support `grouping` tags.
-- Title romanization has flaws: it tries to be as accurate as possible, but Japanese is a very context-dependent language, and it also has no way of knowing what the artist's actual intended reading of the title was.
+- Titles written in shared Han characters can be ambiguous. Chinese-only mode
+  looks for Chinese phrases or corroborating spelling clues and skips uncertain
+  titles. Japanese mode keeps its usual default for ambiguous titles and skips
+  detected Chinese titles. Neither engine can infer every artist's intended reading.
+  Preview individual titles with `python source/chinese_romanizer.py "云海笙歌" "清明"`.
+  Add `--assume-chinese` for text you know is Mandarin. This command only prints
+  readings. To fix a reading or keep a name together, add the phrase to
+  `source/chinese_romanizer_data.py`.
 
 ## Documentation
 

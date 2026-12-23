@@ -35,13 +35,13 @@ class PreviewEngineTests(unittest.TestCase):
             "君は誰": "Kimi wa Dare", "一ヶ月": "Ikkagetsu",
             "ありがとうございます": "Arigatou Gozaimasu",
             "夜空に舞い喰らうもの": "Yozora ni Mai Kurau Mono",
-            "また3時にお会いしましょう": "Mata 3 Ji ni Oai Shimashou",
+            "また3時にお会いしましょう": "Mata Sanji ni Oai Shimashou",
             "コイはふぃっしんぐ": "Koi wa Fisshingu",
             "みしゃくじ": "Mishakuji", "とおりゃんせ": "Tooryanse",
             "ぱちゅみりん": "Pachumirin", "こいいろ きゃらせれ": "Koi Iro Kyarasere",
             "きゅーと": "Kyuuto", "ぱーとちゅー": "Paato Chuu",
             "八雲家のお約束条項ぱーとちゅー": "Yakumoke no Oyakusoku Joukou Paato Chuu",
-            "キャンプ場": "Kyanpujou", "メタルっぽい何か": "Metaruppoi Nan ka",
+            "キャンプ場": "Kyanpujou", "メタルっぽい何か": "Metaruppoi Nani ka",
         }.items():
             with self.subTest(title=title):
                 self.assertEqual(r.to_romaji(title, use_overrides=False), expected)

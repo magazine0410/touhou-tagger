@@ -1,0 +1,4 @@
+# Optional offline Mandarin Pinyin conversion and word segmentation.
+pypinyin==0.55.0
+jieba==0.42.1
+opencc-python-reimplemented==0.1.7

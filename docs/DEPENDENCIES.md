@@ -14,6 +14,7 @@ the compatible transitive dependencies required by those packages.
 | `requirements/browser-fetch.txt` | Playwright | Optional English Touhou Wiki fetching. Install Playwright Chromium separately. Without it, English-wiki lookups are skipped and the mandatory THBWiki source is used. |
 | `requirements/cookie-auto-pull.txt` | browser-cookie3 | Optional local-browser THBWiki-cookie auto-pull. Manual cookies work without it. |
 | `requirements/romanisation.txt` | MeCab, UniDic, pykakasi | Optional Japanese-title romanisation / `titlesort`. The dictionary is a separate download; see [Romanisation dictionary](#romanisation-dictionary). |
+| `requirements/chinese.txt` | pypinyin, jieba, opencc-python-reimplemented | Optional Mandarin Pinyin sort keys. Works offline without UniDic. |
 | `requirements/cue-splitting.txt` | No Python packages | Notes the system tools used by optional CUE splitting. |
 | `requirements/all.txt` | Core and every Python-based optional group | A convenience install for all Python features. |
 
@@ -39,6 +40,7 @@ Install an extra feature group whenever it is wanted:
 ```bash
 python -m pip install -r requirements/cookie-auto-pull.txt
 python -m pip install -r requirements/romanisation.txt
+python -m pip install -r requirements/chinese.txt
 python -m unidic download
 ```
 

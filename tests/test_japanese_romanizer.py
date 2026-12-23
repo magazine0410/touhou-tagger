@@ -14,6 +14,22 @@ import japanese_romanizer
     "MeCab/UniDic is required for romanizer output tests",
 )
 class JapaneseRomanizerTests(unittest.TestCase):
+    def test_frozen_freezer_track_nine_uses_its_japanese_title(self):
+        title = 'ミステリアスローズ'
+        self.assertEqual(japanese_romanizer.title_language(title), 'ja')
+        self.assertEqual(japanese_romanizer.to_romaji(title), 'Mysterious Rose')
+
+    def test_kaijou_title_reaches_japanese_file_conversion(self):
+        title = 'フラワーシティ開場中'
+        with patch.object(japanese_romanizer, 'read_title', return_value=title), \
+                patch.object(japanese_romanizer, 'read_titlesort', return_value=None), \
+                patch.object(japanese_romanizer, 'set_titlesort') as write:
+            result = japanese_romanizer.romanize_file('track.flac', dry_run=True)
+            self.assertEqual(result['status'], 'romanized')
+            self.assertEqual(result['titlesort_new'], japanese_romanizer.to_romaji(title))
+            self.assertIn('Kaijou', result['titlesort_new'])
+            write.assert_called_once_with('track.flac', result['titlesort_new'], dry_run=True)
+
     def test_investigated_japanese_titles_convert_and_pass_language_guard(self):
         cases = {
             "蔷薇": "Bara",

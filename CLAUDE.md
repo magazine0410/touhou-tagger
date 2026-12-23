@@ -56,6 +56,7 @@ touhou_tagger.py   entry point: fetch_album_plan() / tag_album_from_plan() /
 ```
 
 `japanese_romanizer.py` (+ `japanese_romanizer_data.py`) is a standalone romaniser, soft-imported by `touhou_tagger.py` when present.
+`chinese_romanizer.py` (+ `chinese_romanizer_data.py`, reviewed phrase → Pinyin entries) supplies the Romanise tab's offline Mandarin sort keys.
 
 ## Local-only tools (`tools/`)
 

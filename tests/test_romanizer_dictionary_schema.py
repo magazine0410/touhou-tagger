@@ -33,6 +33,21 @@ def _feature(size, **values):
 
 
 class DictionarySchemaTests(unittest.TestCase):
+    def test_historical_form_uses_the_inflected_field_in_both_layouts(self):
+        for size in _SCHEMAS:
+            for written, kana, form, base in (
+                ("想ひ", "オモヒ", "オモイ", "オモウ"),
+                ("匂へ", "ニオヘ", "ニオエ", "ニオウ"),
+                ("歌ふ", "ウタフ", "ウタウ", "ウタウ"),
+            ):
+                with self.subTest(size=size, written=written):
+                    feature = _feature(size, pos1="動詞", pos2="一般", goshu="和",
+                                       orth=written, kana=kana, form=form, formBase=base,
+                                       lForm=base, fConType="B1S6SjShS,B1S8SjShS")
+                    fields = next(csv.reader([feature]))
+                    self.assertEqual(r._surface_reading(written, r._get_reading(feature),
+                                                        fields, standalone=True), form)
+
     def test_surface_inflection_wins_over_base_form_in_both_layouts(self):
         for size in _SCHEMAS:
             for surface, reading, base in (

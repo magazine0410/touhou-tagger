@@ -4,3 +4,4 @@
 -r browser-fetch.txt
 -r cookie-auto-pull.txt
 -r romanisation.txt
+-r chinese.txt

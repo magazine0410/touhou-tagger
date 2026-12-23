@@ -277,8 +277,7 @@ def gui_main() -> None:
       * "Wiki Tagger" — the original drag-and-drop wiki workflow,
         optionally with auto-romanisation when the romaniser is ready.
       * "Romanise" — standalone romanisation for albums that aren't on
-        either wiki.  Only shown when ``japanese_romanizer.is_ready()``
-        is True; otherwise a status-bar hint explains how to enable it.
+        either wiki. Shown when either language engine is available.
       * "Tag Edit" — manual per-track tag editing for quick corrections
         after a wiki tagging run.  Always shown.
 
@@ -704,11 +703,13 @@ def gui_main() -> None:
             *,
             dry_run: bool,
             force_titlesort: bool,
+            chinese_only: bool = False,
         ) -> None:
             super().__init__()
             self._dirs            = directories
             self._dry_run         = dry_run
             self._force_titlesort = force_titlesort
+            self._chinese_only = chinese_only
             # See _WikiWorker for rationale.
             self._cancel_requested = False
 
@@ -731,6 +732,7 @@ def gui_main() -> None:
                             directory,
                             dry_run=self._dry_run,
                             force_titlesort=self._force_titlesort,
+                            chinese_only=self._chinese_only,
                             # A titlesort the user set by hand in the Tag Edit
                             # tab wins over the romaniser, "Force overwrite"
                             # included.  Injected as a predicate so
@@ -3756,7 +3758,9 @@ def gui_main() -> None:
             self._append_log("\n" + msg.replace("\n", " "))
 
     # =====================================================================
-    # Romanise tab (only added when ROMANIZER_AVAILABLE)
+    # The Wiki Tagger still needs the Japanese engine for its own workflow.
+    pinyin_available = (japanese_romanizer is not None
+                        and japanese_romanizer.chinese_romanizer.is_ready())
     # =====================================================================
     class RomanizeTab(QtWidgets.QWidget):
         def __init__(self) -> None:
@@ -3783,9 +3787,8 @@ def gui_main() -> None:
             layout = QtWidgets.QVBoxLayout(main_widget)
 
             layout.addWidget(QtWidgets.QLabel(
-                "Drop album folders here to romanise their Japanese "
-                "titles into the 'titlesort' tag.  The 'title' tag is "
-                "left untouched."
+                "Drop album folders here to generate 'titlesort' from Japanese titles "
+                "or select Chinese only for Pinyin. The 'title' tag stays unchanged."
             ))
 
             # --- Folder table (no slug column needed) ---
@@ -3862,11 +3865,7 @@ def gui_main() -> None:
             layout.addWidget(self._log, stretch=1)
 
             # --- Right side: settings sidebar ----------------------
-            # Settings are kept in strict alphabetical order — the
-            # Romanise tab currently has only three settings so the
-            # grouping question discussed in WikiTaggerTab doesn't
-            # arise here, but if more settings land later, consider
-            # the same section-header approach.
+            # Keep settings in alphabetical order.
             sidebar = QtWidgets.QGroupBox("Settings")
             sidebar.setMinimumWidth(220)
             sidebar_layout = QtWidgets.QVBoxLayout(sidebar)
@@ -3881,14 +3880,24 @@ def gui_main() -> None:
             )
             sidebar_layout.addWidget(self._auto_clear_cb)
 
-            # 2. Dry run
+            self._chinese_only_cb = QtWidgets.QCheckBox("Chinese only (&Pinyin)")
+            self._chinese_only_cb.setChecked(not ROMANIZER_AVAILABLE)
+            self._chinese_only_cb.setEnabled(pinyin_available and ROMANIZER_AVAILABLE)
+            self._chinese_only_cb.setToolTip(
+                "Use toneless Mandarin Pinyin for confidently detected Chinese titles. "
+                "Skip Japanese, mixed and ambiguous titles."
+                if pinyin_available else japanese_romanizer.chinese_romanizer.get_install_hint()
+            )
+            sidebar_layout.addWidget(self._chinese_only_cb)
+
+            # Dry run
             self._dry_run_cb = QtWidgets.QCheckBox("&Dry run")
             self._dry_run_cb.setToolTip(
                 "Show what would be written without modifying files."
             )
             sidebar_layout.addWidget(self._dry_run_cb)
 
-            # 3. Force overwrite existing titlesort
+            # Force overwrite existing titlesort
             self._force_ts_cb = QtWidgets.QCheckBox(
                 "&Force overwrite existing titlesort"
             )
@@ -4093,6 +4102,7 @@ def gui_main() -> None:
                 dirs,
                 dry_run=self._dry_run_cb.isChecked(),
                 force_titlesort=self._force_ts_cb.isChecked(),
+                chinese_only=self._chinese_only_cb.isChecked(),
             )
             self._worker.log_message.connect(self._append_log)
             self._worker.album_done.connect(self._on_album_done)
@@ -5413,7 +5423,7 @@ def gui_main() -> None:
             tabs.addTab(wiki_tab, "&Wiki Tagger")
 
             romanize_tab: RomanizeTab | None = None
-            if ROMANIZER_AVAILABLE:
+            if ROMANIZER_AVAILABLE or pinyin_available:
                 romanize_tab = RomanizeTab()
                 tabs.addTab(romanize_tab, "&Romanise")
 
@@ -5545,19 +5555,24 @@ def gui_main() -> None:
             # Status bar: explain what's missing if the romaniser
             # didn't load (but only when the user might care — i.e.
             # they have the module file but not its deps).
-            if ROMANIZER_AVAILABLE:
+            if japanese_romanizer is not None and japanese_romanizer.chinese_romanizer.DATA_LOAD_ERROR:
+                self.statusBar().showMessage(japanese_romanizer.chinese_romanizer.DATA_LOAD_ERROR)
+            elif ROMANIZER_AVAILABLE:
                 if PYKAKASI_HINT_NEEDED:
                     self.statusBar().showMessage(
                         "Romaniser ready.  (Optional: pip install --user "
                         "pykakasi for better rare-kanji coverage.)"
                     )
+            elif pinyin_available:
+                self.statusBar().showMessage(
+                    "Pinyin ready. Install MeCab and UniDic for Japanese titles."
+                )
             elif ROMANIZER_IMPORT_OK:
                 # Module imported but is_ready() returned False —
                 # MeCab or UniDic missing.
                 self.statusBar().showMessage(
-                    "Romanise tab disabled — install MeCab + UniDic to "
-                    "enable.  See status: pip install --user "
-                    "mecab-python3 unidic && python -m unidic download"
+                    "Romanise tab disabled — install MeCab and UniDic for Japanese "
+                    "or requirements/chinese.txt for Mandarin."
                 )
             else:
                 # Module file isn't even alongside the script.

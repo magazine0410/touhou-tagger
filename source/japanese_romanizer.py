@@ -58,6 +58,7 @@ import re
 import sys
 import unicodedata
 
+import chinese_romanizer
 import mutagen
 from mutagen.id3 import ID3, TSOT, ID3NoHeaderError
 from mutagen.mp4 import MP4
@@ -272,6 +273,45 @@ def _get_reading(feature: str) -> str | None:
             return parts[index]
     return None
 
+
+_HISTORICAL_KANA = dict(zip("ハヒフヘホヰヱヲ", "ワイウエオイエオ"))
+
+
+def _surface_reading(surface: str, reading: str, parts: list[str], *, standalone: bool) -> str:
+    """Resolve narrow discrepancies between UniDic's kana and spoken forms."""
+    if len(parts) < 13:
+        return reading
+    # Some common nouns have an attributive variant with an unwritten ノ
+    # (叢雲, 竹取). The variants need not have the same dictionary cost.
+    # Never strip an actual の, or change a name or the token boundaries.
+    if (parts[:2] == ["名詞", "普通名詞"] and reading == parts[6] + "ノ"
+            and _KANA_ONLY_RE.fullmatch(parts[6])
+            and all(_KANJI_RE.fullmatch(ch) for ch in surface)):
+        return parts[6]
+    # In a single lexical token like こんにちは or 或いは, the final
+    # particle isn't available to the usual particle renderer.
+    if (parts[0] in ("感動詞", "接続詞") and reading.endswith("ハ")
+            and parts[9] == reading[:-1] + "ワ"):
+        return parts[9]
+    # In both supported layouts, form (not formBase) is two fields
+    # after kana. It keeps inflections and long vowels, unlike pron.
+    # Require written historical kana and account for every difference.
+    form_index = {26: 19, 29: 22}.get(len(parts))
+    # A kana-only verb inside a longer run can be a spurious parse of
+    # part of a loanword (いふ in らいふ). Keep its written sounds.
+    if (form_index is not None and parts[12] == "和"
+            and parts[0] in ("動詞", "形容詞", "名詞", "副詞")
+            and (standalone or parts[0] == "名詞" or _KANJI_RE.search(surface)
+                 or (len(surface) >= 3 and parts[form_index] == parts[6]))
+            and parts[1] != "固有名詞" and parts[form_index - 2] == reading):
+        form = parts[form_index]
+        if (form != reading and len(form) == len(reading)
+                and all(a == b or (_HISTORICAL_KANA.get(a) == b and chr(ord(a) - 0x60) in surface)
+                        for a, b in zip(reading, form))):
+            return form
+    return reading
+
+
 # ---------------------------------------------------------------------------
 # Katakana okurigana normalisation
 # ---------------------------------------------------------------------------
@@ -317,6 +357,90 @@ def _normalize_katakana_okurigana(text: str) -> str:
         if follows_kanji and not prev_kata and not next_kata:
             result[i] = chr(cp - 0x60)  # katakana → hiragana offset
     return "".join(result)
+
+
+_KATAKANA_ENDING_RE = re.compile(rf"(?<=[{_KANJI_CHARS}])[ァ-ヺー]{{2,}}")
+
+
+def _is_inflection(stem: str, ending: str, *, native_noun: bool) -> bool:
+    """Require two kana of inflection before any ordinary particles."""
+    candidate = _read_tokens(stem + ending)
+    if not candidate or any(t.unknown for t in candidate):
+        return False
+    head = candidate[0]
+    # Rare contractions and an ambiguous imperative are weak evidence
+    # against an independent noun (恋ウタ, 恋イロ).
+    if (head.pos not in ("動詞", "形容詞") or head.end <= len(stem)
+            or head.conjugation_form in ("連用形-ウ音便", "未然形-撥音便")
+            or (native_noun and head.conjugation_form.startswith("命令形"))):
+        return False
+    stop = head.end
+    for i, token in enumerate(candidate[1:], 1):
+        # A stray copula or an incomplete auxiliary stem isn't evidence
+        # of an inflection (歌ハナ, 奏セレナデス).
+        if ((token.pos == "助動詞" and token.lemma_reading != "ダ"
+             and not token.conjugation_form.startswith("語幹"))
+                or (token.sub_pos == "接続助詞" and token.surface in ("て", "で"))
+                or (token.pos == "接尾辞" and token.surface == "さ")
+                or (candidate[i - 1].sub_pos == "接続助詞" and token.pos == "動詞"
+                    and token.sub_pos == "非自立可能")):
+            stop = token.end
+        else:
+            return stop >= len(stem) + 2 and all(t.pos == "助詞" for t in candidate[i:])
+    return stop >= len(stem) + 2
+
+
+def _normalize_katakana_endings(analysis: str, original: str, *, use_overrides: bool) -> str:
+    """Test multi-kana inflections without guessing a suffix of a noun.
+
+    Require a dictionary predicate spanning the preceding kanji and at
+    least two kana of inflection (including auxiliaries). A single イ
+    cannot split 白イルカ, 赤イカリング or 狂イザヨイ. Only leave a
+    katakana tail when it is a separate borrowing (斬レヌパラドックス).
+    """
+    tokens = None
+    for match in _KATAKANA_ENDING_RE.finditer(analysis):
+        run = match.group()
+        start, end = match.span()
+        if (len(run) > 40 or any(ch in _KATAKANA_OKURIGANA_EXEMPT for ch in run)
+                or not re.match(r"[ァ-ヴ]{2}", run)):
+            continue
+        if tokens is None:
+            tokens = _read_reviewed_tokens(analysis, original, use_overrides=use_overrides)
+        group = [t for t in tokens if t.start < end and t.end >= start]
+        if (not group or group[0].end != start or group[-1].end != end
+                or any(t.replacement is not None for t in group)
+                or (use_overrides and _loanword_match(group[1:]) is not None)):
+            continue
+        stem = group[0].surface
+        # Keep a known noun intact. Two-letter runs have frequent
+        # homophones (シイ/椎, イタ/板), so check the verb in context.
+        # Inspect the standalone run as well as the contextual parse.
+        # Even オルゴール can look like オル + ゴール in isolation.
+        separate = _repair_katakana_fragments(run, _read_tokens(run))
+        nouns = all(not t.unknown and t.sub_pos == "普通名詞" for t in separate)
+        native_noun = len(separate) == 1 and nouns and separate[0].goshu == "和"
+        if len(run) >= 3 and ((len(separate) == 1 and nouns)
+                              or (len(group) == 2 and group[1].sub_pos == "普通名詞"
+                                  and not group[1].unknown)):
+            continue
+        for size in range(min(len(run), 12), 1, -1):
+            ending, tail = run[:size], run[size:]
+            if not re.fullmatch(r"[ァ-ヴ]+", ending):
+                continue
+            if tail:
+                if len(tail) < 3 or nouns:
+                    continue
+                foreign = _read_tokens(tail)
+                if len(foreign) != 1 or foreign[0].unknown or foreign[0].goshu != "外":
+                    continue
+            hira = "".join(chr(ord(ch) - 0x60) for ch in ending)
+            if not _is_inflection(stem, hira, native_noun=native_noun):
+                continue
+            analysis = analysis[:start] + hira + analysis[start + size:]
+            break
+    return analysis
+
 
 # ---------------------------------------------------------------------------
 # Fragmented hiragana word and long-vowel-mark normalisation
@@ -849,20 +973,15 @@ def _read_tokens(text: str, original: str | None = None) -> list[_Token]:
                     # Kana already specifies its reading, including expressive ー
                     # and v/b distinctions that dictionary entries may normalize.
                     reading = _to_katakana(expanded_original[start:end])
-                    # Written は in lexical greetings is pronounced wa even
-                    # when the whole greeting is an interjection, not a particle.
-                    # Retain all other written vowels and expressive spellings.
-                    pronunciation = parts[9] if len(parts) > 9 else ""
-                    if (parts[0] == "感動詞" and reading.endswith("ハ")
-                            and pronunciation == reading[:-1] + "ワ"):
-                        reading = pronunciation
-                    elif source in _KATAKANA_OKURIGANA_EXEMPT:
+                    if source in _KATAKANA_OKURIGANA_EXEMPT:
                         reading = _get_reading(node_feature) or source
                 elif surface == "々" and tokens:
                     reading = tokens[-1].reading
                 elif not reading:
                     reading = (_pykakasi_reading(source)
                                if _KANJI_RE.search(source) else source)
+                if not unknown and source != "々":
+                    reading = _surface_reading(surface, reading, parts, standalone=surface == text)
                 tokens.append(_Token(
                     surface, source, reading, parts[0],
                     parts[1] if len(parts) > 1 else "",
@@ -1061,6 +1180,117 @@ def _repair_katakana_fragments(segment: str, tokens: list[_Token]) -> list[_Toke
     return result
 
 
+def _repair_initial_hiragana(segment: str, tokens: list[_Token], *,
+                             use_overrides: bool) -> list[_Token]:
+    """Recheck a short title-opening run parsed as orphaned grammar.
+
+    Require a complete word in a quoted context, not merely a homophone
+    somewhere in the lattice (だから/宝, かも/鴨). Never take a word out
+    of the middle of a hiragana phrase or consume a reviewed spelling.
+    """
+    if len(tokens) < 2 or tokens[0].pos not in ("助詞", "助動詞"):
+        return tokens
+    match = re.match(r"[ぁ-ゖ]{2,8}(?![ぁ-ゖー])", segment)
+    if not match:
+        return tokens
+    run = match.group()
+    group = [t for t in tokens if t.start < len(run)]
+    if (len(group) < 2 or group[-1].end != len(run)
+            or any(t.replacement is not None or t.original != t.surface for t in group)
+            or (use_overrides and _loanword_match(group) is not None)):
+        return tokens
+    candidates = _read_tokens("「" + run + "」")
+    # A bare は + sentence-ending particle (はね) still looks grammatical
+    # between quotes. An object marker tests the standalone noun reading.
+    if (len(candidates) != 3 and len(run) == 2 and group[0].surface == "は"
+            and group[1].sub_pos == "終助詞"):
+        candidates = _read_tokens("「" + run + "を")
+    if len(candidates) != 3:
+        return tokens
+    word = candidates[1]
+    if (word.surface != run or word.unknown or word.goshu not in ("和", "漢")
+            or not ((word.pos == "名詞" and word.sub_pos == "普通名詞")
+                    or word.pos in ("副詞", "形状詞")
+                    or (word.pos == "動詞" and word.conjugation_form.startswith("命令形")))):
+        return tokens
+    return [replace(word, start=0, end=len(run)), *tokens[len(group):]]
+
+
+def _repair_initial_affix(tokens: list[_Token]) -> list[_Token]:
+    """Recover a free noun where UniDic started a title with a bound form.
+
+    A short quoted phrase supplies a left boundary in the lattice. Keep
+    the following particle for context (風に), but omit the rest of the
+    sentence, which can pull に towards the copula (風になる). Never
+    reinterpret the first character of a potential compound.
+    """
+    if not tokens:
+        return tokens
+    head = tokens[0]
+    if (head.pos not in ("接尾辞", "接頭辞") or head.start
+            or head.unknown or head.replacement is not None
+            or head.original != head.surface or not _KANJI_RE.fullmatch(head.surface)):
+        return tokens
+    following = tokens[1] if len(tokens) > 1 else None
+    particle = ""
+    if following:
+        if (head.pos == "接頭辞" or following.start != head.end
+                or following.replacement is not None):
+            return tokens
+        if following.pos == "助詞" or (following.pos == "助動詞" and following.surface == "に"):
+            particle = following.surface
+        elif following.pos != "動詞":
+            return tokens
+    alternate = _read_tokens("「" + head.surface + particle)
+    if len(alternate) < 2:
+        return tokens
+    noun = alternate[1]
+    if (noun.surface != head.surface or noun.unknown or noun.reading == head.reading
+            or noun.pos != "名詞" or noun.sub_pos != "普通名詞" or noun.pos3 != "一般"
+            or (head.pos == "接尾辞" and noun.goshu != "和")
+            or (not following and noun.lemma != head.surface)):
+        return tokens
+    result = list(tokens)
+    result[0] = replace(noun, start=head.start, end=head.end)
+    if (following and particle == "に" and following.pos == "助動詞" and len(alternate) == 3
+            and alternate[2].surface == particle and alternate[2].pos == "助詞"):
+        result[1] = replace(alternate[2], original=following.original,
+                            start=following.start, end=following.end)
+    return result
+
+
+def _directional_particle(tokens: list[_Token], i: int) -> bool:
+    """Recognize katakana ヘ and ヘノ only after a noun (キミヘ, not ハとヘ)."""
+    if (i and tokens[i].original == "ノ" and tokens[i].lemma_reading == "ノ"
+            and tokens[i - 1].end == tokens[i].start):
+        i -= 1
+    particle = tokens[i]
+    return (i > 0 and particle.original == "ヘ" and particle.sub_pos == "格助詞"
+            and particle.lemma_reading == "ヘ" and tokens[i - 1].end == particle.start
+            and tokens[i - 1].pos in ("名詞", "代名詞"))
+
+
+def _repair_nani(tokens: list[_Token]) -> list[_Token]:
+    """Prefer the full pronoun 何 before a verb or particle (何を想う).
+
+    UniDic also selects ナン for the pronoun before を, が, も and か.
+    Keep the contracted contexts, including ambiguous 何で. Counters
+    (何度), compounds and inflections of だ/です keep their own analysis.
+    """
+    result = list(tokens)
+    for i, t in enumerate(tokens):
+        if (t.original != "何" or t.pos != "代名詞" or t.reading != "ナン"
+                or t.lemma_reading != "ナニ"):
+            continue
+        if i + 1 < len(tokens) and tokens[i + 1].surface != "・":
+            next_token = tokens[i + 1]
+            if (next_token.start != t.end or next_token.pos not in ("助詞", "動詞")
+                    or next_token.surface in ("の", "と", "て", "って", "ぞ", "で")):
+                continue
+        result[i] = replace(t, reading=t.lemma_reading)
+    return result
+
+
 # Regular numeral/counter morphology belongs to the engine, independently of
 # title/phrase overrides.  Limit the resolver to counters with reviewed rules.
 # See the Japan Foundation's BTS00010 counter table (教科書を作ろう).
@@ -1068,14 +1298,25 @@ _COUNTERS = {
     "本": "ホン", "匹": "ヒキ", "杯": "ハイ", "個": "コ",
     "回": "カイ", "階": "カイ", "曲": "キョク", "冊": "サツ",
     "歳": "サイ", "人": "ニン", "月": "ガツ",
-    "番": "バン", "番目": "バンメ", "時間": "ジカン",
+    "番": "バン", "番目": "バンメ", "時間": "ジカン", "時": "ジ",
+    "日": "ニチ", "日間": "ニチカン", "日中": "ニチジュウ", "週間": "シュウカン",
+    "分": "フン", "分間": "フンカン", "度": "ド",
+    "分咲": "ブザキ", "分咲き": "ブザキ",
+    "歩": "ホ", "発": "ハツ", "泊": "ハク",
     "ヶ月": "カゲツ", "箇月": "カゲツ", "か月": "カゲツ", "カ月": "カゲツ",
+    "ヵ月": "カゲツ", "ケ月": "カゲツ",
     "つ": "ツ",
 }
 # The native series is irregular and stops at nine (ten is 十 alone, とお).
 _NATIVE_TSU_READINGS = {
     1: "ヒトツ", 2: "フタツ", 3: "ミッツ", 4: "ヨッツ", 5: "イツツ",
     6: "ムッツ", 7: "ナナツ", 8: "ヤッツ", 9: "ココノツ",
+}
+_DAY_READINGS = {
+    1: "ツイタチ", 2: "フツカ", 3: "ミッカ", 4: "ヨッカ", 5: "イツカ",
+    6: "ムイカ", 7: "ナノカ", 8: "ヨウカ", 9: "ココノカ", 10: "トオカ",
+    14: "ジュウヨッカ", 17: "ジュウシチニチ", 19: "ジュウクニチ", 20: "ハツカ",
+    24: "ニジュウヨッカ", 27: "ニジュウシチニチ", 29: "ニジュウクニチ",
 }
 _NUMERAL_CHARS = "0-9零〇一二三四五六七八九十百千万億"
 _NUMBER_COUNTER_RE = re.compile(
@@ -1141,6 +1382,19 @@ def _counter_reading(number: int, counter: str) -> str | None:
         return _NATIVE_TSU_READINGS.get(number)
     stem = _number_reading(number)
     tail = _COUNTERS[counter]
+    if counter == "日中":
+        return "イチニチジュウ" if number == 1 else None
+    if counter in ("日", "日間"):
+        if number == 0:
+            return None
+        if number == 1 and counter == "日間":
+            return "イチニチカン"
+        return _DAY_READINGS.get(number, stem + "ニチ") + ("カン" if counter == "日間" else "")
+    if counter in ("分咲", "分咲き"):
+        # A proportion of open blossoms, not a time in minutes.
+        if number > 10:
+            return None
+        return {0: "レイ", 7: "シチ"}.get(number, stem) + tail
     if counter == "月":
         if not 1 <= number <= 12:
             return None
@@ -1152,15 +1406,21 @@ def _counter_reading(number: int, counter: str) -> str | None:
             stem = stem[:-2] + "ヨ"
     elif counter == "歳" and number == 20:
         return "ハタチ"
-    elif counter == "時間":
+    elif counter in ("時間", "時"):
+        if not number and counter == "時":
+            return "レイジ"
+        if counter == "時" and stem.endswith("ナナ"):
+            stem = stem[:-2] + "シチ"
         for ending, replacement in (("ヨン", "ヨ"), ("キュウ", "ク")):
             if stem.endswith(ending):
                 stem = stem[:-len(ending)] + replacement
                 break
-    elif tail[0] in "ホヒハカキコサ":
+    elif number == 0 and counter == "度":
+        return "レイド"
+    elif tail[0] in "ホヒハフカキコサシ":
         # 1/8/10 before h/k/s; 6 and hundreds before h/k only.
         endings = ["イチ", "ハチ", "ジュウ"]
-        if tail[0] in "ホヒハカキコ":
+        if tail[0] in "ホヒハフカキコ":
             endings += ["ロク", "ヒャク", "ビャク", "ピャク"]
         for ending in endings:
             if stem.endswith(ending):
@@ -1171,9 +1431,44 @@ def _counter_reading(number: int, counter: str) -> str | None:
                 tail = {"本": "ポン", "匹": "ピキ", "杯": "パイ"}[counter]
             elif stem.endswith(("サン", "セン", "ゼン", "マン")):
                 tail = {"本": "ボン", "匹": "ビキ", "杯": "バイ"}[counter]
+        elif counter in ("分", "分間", "歩", "発", "泊"):
+            if (stem.endswith(("ッ", "サン", "セン", "ゼン", "マン"))
+                    or (counter in ("分", "分間") and stem.endswith("ヨン"))):
+                tail = {"ホ": "ポ", "ハ": "パ", "フ": "プ"}[tail[0]] + tail[1:]
         elif counter == "階" and stem.endswith("サン"):
             tail = "ガイ"
     return stem + tail
+
+
+def _contextual_counter_reading(value: int, match: re.Match[str], last: _Token) -> str | None:
+    """Disambiguate homographs using the written context and UniDic."""
+    counter = match[2]
+    if counter not in ("日", "分"):
+        return _counter_reading(value, counter)
+    before, after = match.string[:match.start()], match.string[match.end():]
+    if counter == "分":
+        # Musical subdivisions and fractions are not minutes. 十分 can
+        # also mean "sufficient". A clock supplies stronger evidence than
+        # UniDic in e.g. 23時55分の… and 一分一秒.
+        if value in (2, 4, 8, 16, 32, 64) and after.startswith(("音符", "休符", "アルペジオ")):
+            return ("シ" if value == 4 else _number_reading(value)) + "ブ"
+        if match[0] == "五分" and (before.endswith("五分") or after.startswith("五分")):
+            return "ゴブ"
+        if (last.lemma_reading != "フン" and not re.search(rf"[{_NUMERAL_CHARS}]時$", before)
+                and not re.match(rf"[{_NUMERAL_CHARS}]+秒", after)):
+            return None
+    if counter == "日":
+        if value == 3 and after.startswith("月"):
+            return None  # 三日月 is a noun, not the third day.
+        # Keep the calendar reading for a bare 一日 and dates such as
+        # 4月1日. An elapsed day (一日目, 一日の終わり, …の一日)
+        # uses the regular duration reading.
+        if (value == 1 and not before.endswith("月")
+                and (last.reading == "ニチ" or before.endswith(("の", "ある"))
+                     or after.startswith(("目", "前", "後", "だけ", "で", "を", "の", "が"))
+                     or re.match(rf"[{_NUMERAL_CHARS}]", after))):
+            return "イチニチ"
+    return _counter_reading(value, counter)
 
 
 def _number_counter_spans(segment: str, tokens: list[_Token]) -> dict[int, tuple[int, str]]:
@@ -1197,16 +1492,17 @@ def _number_counter_spans(segment: str, tokens: list[_Token]) -> dict[int, tuple
         if start and tokens[start - 1].surface == "第":
             continue
         value = _number_value(match[1])
-        if value is not None:
-            reading = _counter_reading(value, match[2])
-            if reading:
-                spans[start] = end, reading
+        if value is None:
+            continue
+        reading = _contextual_counter_reading(value, match, tokens[end - 1])
+        if reading:
+            spans[start] = end, reading
     return spans
 
 
-# Sino-Japanese numeral sandhi (一/六/八/十 → イッ/ロッ/ハッ/ジッ) only occurs
-# before k/s/t/p and their palatal or voiced variants.
-_NUMERAL_GEMINATION_ONSETS = "kstpcgzdbj"
+# A numeral can double k/s/t/p (including ch), not a voiced onset such
+# as the d in 一生に一度. This restriction does not apply to loanwords.
+_NUMERAL_GEMINATION_ONSETS = "kstpc"
 
 
 def _repair_numeral_allomorphs(tokens: list[_Token]) -> list[_Token]:
@@ -1219,6 +1515,7 @@ def _repair_numeral_allomorphs(tokens: list[_Token]) -> list[_Token]:
     result = list(tokens)
     for i, token in enumerate(result):
         if (token.sub_pos != "数詞" or not token.reading.endswith("ッ")
+                or _KANA_ONLY_RE.fullmatch(token.original)
                 or not _KANA_ONLY_RE.fullmatch(token.lemma_reading)
                 or token.lemma_reading.endswith("ッ")):
             continue
@@ -1242,8 +1539,8 @@ def _restore_counter_base_readings(
 ) -> list[_Token]:
     """After a numeral kept as digits, read its counter in the base form.
 
-    UniDic gives 分間 the assimilated reading プンカン after 3, but digits
-    carry no sound to assimilate to: 3分間 is 3 Funkan, not 3 Punkan.
+    UniDic gives 分間 the assimilated reading プンカン after 03, but digits
+    kept as written carry no sound to assimilate to (03分間 → 03 Funkan).
     Counters with reviewed rules are read as complete units instead.
     """
     result = list(tokens)
@@ -1442,15 +1739,22 @@ def _automatic_loanword_spans(segment: str, tokens: list[_Token], reserved: set[
     A failed run is never retried at its internal token boundaries. A known
     reviewed word, however, supplies a real boundary for its neighbours.
     """
+    def katakana_word(token: _Token) -> bool:
+        # A normalized auxiliary (ヌ in 斬レヌパラドックス) belongs to
+        # the verb and must not block the loanword which follows.
+        if token.original != token.surface and token.pos in ("助詞", "助動詞"):
+            return False
+        return bool(re.fullmatch(r"[ァ-ヺー]+", token.original))
+
     replacements = {}
     i = 0
     while i < len(tokens):
-        if i in reserved or not re.fullmatch(r"[ァ-ヺー]+", tokens[i].original):
+        if i in reserved or not katakana_word(tokens[i]):
             i += 1
             continue
         end = i + 1
         while (end < len(tokens) and end not in reserved
-               and re.fullmatch(r"[ァ-ヺー]+", tokens[end].original)
+               and katakana_word(tokens[end])
                and segment[tokens[end - 1].end:tokens[end].start] in ("", "・")
                # An unknown name on either side of a ・ is its own word;
                # it must not make a known neighbour (サロン・ド・…) fail.
@@ -1486,6 +1790,79 @@ def _automatic_loanword_spans(segment: str, tokens: list[_Token], reserved: set[
         replacements.update((i + key, value) for key, value in values.items())
         i = end
     return replacements
+
+
+def _compound_noun(written: str, start: int) -> _Token | None:
+    """Require independent, whole-word agreement on the surface kana.
+
+    The cheapest UniDic entry need not be the right one. In particular,
+    三日月 has a ミカツキ entry as well as the corroborated ミカヅキ.
+    """
+    try:
+        converted = _kks.convert(written)
+        if len(converted) != 1 or converted[0].get("orig") != written:
+            return None
+        reading = converted[0].get("kana")
+        if not reading or not _KANA_ONLY_RE.fullmatch(reading):
+            return None
+        lattice = MeCab.Lattice()
+        lattice.set_sentence(written)
+        if not _mecab.parse(lattice):
+            return None
+        matches = []
+        node = lattice.begin_nodes(0)
+        while node:
+            if (node.stat == MeCab.MECAB_NOR_NODE and node.surface == written
+                    and _get_reading(node.feature) == reading):
+                parts = next(csv.reader([node.feature]))
+                if (len(parts) > 12 and parts[0] == "名詞"
+                        and (parts[1] == "普通名詞" or written == "三日月")):
+                    matches.append((parts[1] != "普通名詞", node.wcost, parts))
+            node = node.bnext
+    except (AttributeError, NameError, RuntimeError, TypeError):
+        # Older taggers may not expose the lattice. Keep the original parse.
+        return None
+    if not matches:
+        return None
+    _, _, parts = min(matches)
+    return _Token(written, written, reading, parts[0], parts[1], parts[12], parts[6],
+                  start, start + len(written), conjugation_form=parts[5],
+                  lemma=parts[7], pos3=parts[2])
+
+
+_COMPOUND_KANJI_RE = re.compile(rf"[{_KANJI_CHARS}]{{2,4}}")
+_COMPOUND_NUMERAL_RE = re.compile(rf"[{_NUMERAL_CHARS}]")
+
+
+def _kanji_compound_at(segment: str, tokens: list[_Token], i: int,
+                       protected: set[int]) -> tuple[int, _Token] | None:
+    """Recover a split noun like 月下 in 月下美人, longest match first."""
+    start = tokens[i].start
+    # Never start inside a kanji run (第二期 | 月取飛翔, not 期月).
+    if (not PYKAKASI_AVAILABLE or i + 1 >= len(tokens)
+            or (start and _KANJI_RE.fullmatch(segment[start - 1]))
+            or not _KANJI_RE.fullmatch(segment[start])):
+        return None
+    for end in range(min(i + 4, len(tokens)), i + 1, -1):
+        stop = tokens[end - 1].end
+        if stop - start > 4 or protected.intersection(range(i, end)):
+            continue
+        written = segment[start:stop]
+        if not _COMPOUND_KANJI_RE.fullmatch(written):
+            continue
+        group = tokens[i:end]
+        if (any(t.surface != t.original or t.sub_pos == "固有名詞" for t in group)
+                or not any(t.pos in ("接頭辞", "接尾辞") for t in group)):
+            continue
+        # The counter rules deliberately leave 三日月 for the noun reading.
+        # Otherwise keep numerals intact, including dates like 四月一日.
+        if written != "三日月" and (_COMPOUND_NUMERAL_RE.search(written)
+                                 or any(t.sub_pos == "数詞" for t in group)):
+            continue
+        noun = _compound_noun(written, start)
+        if noun and noun.reading != "".join(t.reading for t in group):
+            return end, noun
+    return None
 
 
 def _splits_kana_mora(left: _Token, right: _Token) -> bool:
@@ -1580,7 +1957,7 @@ _HONORIFIC_SUFFIXES = {"さん": "サン", "ちゃん": "チャン", "くん": "
                        "さま": "サマ", "様": "サマ", "殿": "ドノ"}
 
 
-_CLASSICAL_ADJECTIVE_RE = re.compile(rf'[{_KANJI_CHARS}]+[ぁ-ゖ]{{0,16}}き')
+_CLASSICAL_ADJECTIVE_RE = re.compile(rf'[{_KANJI_CHARS}]+(?:[ぁ-ゖ]{{0,16}}き|シキ(?![ァ-ヺー]))')
 
 
 def _repair_classical_adjectives(
@@ -1592,7 +1969,7 @@ def _repair_classical_adjectives(
     Try its modern -i spelling in the same sentence, accepting it only when
     the dictionary recognizes the entire span as one inflected adjective.
     This is not a kanji-reading guess; valid existing analyses and reviewed
-    phrases win, and written gaps or katakana endings are never rewritten.
+    phrases win. The same test applies to a complete シキ ending (麗シキ).
     """
     repaired: dict[int, list[_Token]] = {}
     for match in _CLASSICAL_ADJECTIVE_RE.finditer(original):
@@ -1621,7 +1998,8 @@ def _repair_classical_adjectives(
             for size in range(1, 5) for i in range(len(tokens) - size + 1)
         ):
             continue
-        candidate = analysis[:end - 1] + "い" + analysis[end:]
+        modern = "しい" if match.group().endswith("シキ") else "い"
+        candidate = analysis[:end - len(modern)] + modern + analysis[end:]
         alternatives = _read_reviewed_tokens(candidate, original, use_overrides=use_overrides)
         adjective = next((t for t in alternatives
                           if t.start == start and t.end == end), None)
@@ -1688,13 +2066,20 @@ def _romanize_segment(
     :func:`explain_romaji`) so callers can tell which words came from a
     reviewed table, a numeral rule, a UniDic etymon or a guessed reading.
     """
-    analysis = _normalize_hiragana_long_vowels(_normalize_native_katakana(
-        _normalize_katakana_okurigana(_modernize_variant_kanji(
-            _expand_kana_iteration_marks(segment)))), use_overrides=use_overrides)
+    analysis = _normalize_katakana_okurigana(_modernize_variant_kanji(
+        _expand_kana_iteration_marks(segment)))
+    analysis = _normalize_katakana_endings(analysis, segment, use_overrides=use_overrides)
+    analysis = _normalize_hiragana_long_vowels(
+        _normalize_native_katakana(analysis), use_overrides=use_overrides)
     tokens = _repair_classical_adjectives(
         analysis, segment, _read_reviewed_tokens(analysis, segment, use_overrides=use_overrides),
         use_overrides=use_overrides)
     tokens = _repair_katakana_fragments(segment, tokens)
+    if first_in_title:
+        tokens = _repair_initial_affix(tokens)
+        tokens = _repair_initial_hiragana(segment, tokens, use_overrides=use_overrides)
+    if "何" in segment:
+        tokens = _repair_nani(tokens)
     dots = frozenset(t.start for t in tokens if t.surface == "・")
     tokens = _repair_numeral_allomorphs([t for t in tokens if t.surface != "・"])
     number_spans = _number_counter_spans(segment, tokens)
@@ -1730,6 +2115,11 @@ def _romanize_segment(
         i += 1
     dictionary_words = (_automatic_loanword_spans(segment, tokens, reserved)
                         if restore_loanwords else {})
+    # Resolve compounds only after reviewed spellings and counters have
+    # claimed their spans. For example, 御霊 must not take 霊 from 霊遷.
+    protected = reserved.union(dictionary_words)
+    for start, (end, _) in number_spans.items():
+        protected.update(range(start, end))
     words: list[_RenderedWord] = []
     entries: list[tuple[dict, list[_Token]]] = []
 
@@ -1761,6 +2151,14 @@ def _romanize_segment(
             note(tokens[i:end], words[-1].text, reading, "counter")
             i = end
             continue
+        compound = _kanji_compound_at(segment, tokens, i, protected)
+        if compound:
+            end, noun = compound
+            word = _kana_to_romaji(noun.reading).capitalize()
+            words.append(_RenderedWord([noun], word, noun.reading))
+            note([noun], word, noun.reading, "dictionary")
+            i = end
+            continue
         if replacement is None and i in dictionary_words:
             replacement = dictionary_words[i]
         if replacement is None:
@@ -1776,11 +2174,11 @@ def _romanize_segment(
         if replacement is None:
             word = _kana_to_romaji(reading)
             if token.pos == "助詞":
-                # A literal katakana letter (ハ, ヘ) is not rewritten into a
-                # phonetic particle unless the analysis normalized it.
+                # Keep literal katakana letters (ハ, ヘ) unless the analysis
+                # normalized them or the noun supplies directional context.
                 literal_kata = token.original == token.surface and all(
                     "ァ" <= ch <= "ヺ" for ch in token.original)
-                if literal_kata:
+                if literal_kata and not _directional_particle(tokens, i):
                     word = word.capitalize()
                 else:
                     word = {"ha": "wa", "he": "e"}.get(word, word)
@@ -1795,7 +2193,7 @@ def _romanize_segment(
                 pass
             elif token.pos != "接尾辞" or i == 0 or _kept_as_digits(tokens[i - 1]):
                 # A suffix is lowercased when joined to its stem; after a
-                # numeral kept as digits it stands alone (10 Tsu, 3 Ka).
+                # numeral kept as digits it stands alone (10 Tsu).
                 word = word.capitalize()
         else:
             word = replacement
@@ -1922,6 +2320,16 @@ def _romanize_segment(
             merge = True
             addition = "-" + addition.lower()
         if adjacent and previous is not None and not previous.opaque and not word.opaque:
+            # A normalized classical シ after a continuative stem and
+            # before a noun belongs to the inflection (封ジラレシ妖怪).
+            # UniDic may tag it as a particle or as a separate verb.
+            stem = previous.tokens[-1]
+            if (current.original == "シ" and current.surface == "し"
+                    and stem.original != stem.surface and stem.pos in ("動詞", "助動詞")
+                    and stem.conjugation_form.startswith("連用形")
+                    and index + 1 < len(words) and words[index + 1].tokens[0].pos == "名詞"
+                    and words[index + 1].tokens[0].start == current.end):
+                merge = True
             # UniDic sometimes splits the classical adjective 儚き into the
             # adjective stem 儚 and a noun/verb き.  Repair only an exact,
             # adjacent hiragana ending after an explicitly identified stem;
@@ -2037,7 +2445,7 @@ def _decoration_spans(text: str):
         if value.startswith(("o彡", "O彡")) or (
                 any(ch in value for ch in "∀ωД⊿益ಠ")
                 and not re.search(r"[A-Za-z0-9ぁ-ゖァ-ヺ]", value)
-                and not _KANJI_RE.search(value.replace("益", ""))):
+                and not _KANJI_RE.search(value.replace("益", "").replace("〇", ""))):
             yield match.start(), match.end(), value, True
 
 
@@ -2064,25 +2472,40 @@ def _language_skip_reason(title: str, path: str | None = None) -> str | None:
             return "skip_non_japanese"
     for start, end, _, _ in reversed(list(_reviewed_title_spans(text))):
         text = text[:start] + " " * (end - start) + text[end:]
-    # These Chinese expressions are not evidence for Japanese readings, even
-    # if another part of the title contains kana (e.g. Chinese credits).
-    if any(marker in text for marker in (
-            "你好", "欢迎", "歡迎", "主题曲", "翻自", "交响管乐",
-            "交響管樂", "开场", "開場", "我们", "我們", "你们", "你們",
-            "什么", "甚麼", "怎么", "怎麼", "这里", "這裡", "的故事")):
+    if chinese_romanizer.has_chinese_exclusion_marker(text):
         return "skip_non_japanese"
     return None
+
+
+def title_language(title: str, path: str | None = None) -> str:
+    """Route file titles, keeping reviewed Japanese spellings ahead of inference.
+
+    Unknown titles retain the Japanese engine's historical default. Explicit
+    exclusions only supply supporting evidence, never a language on their own.
+    """
+    excluded = bool(_language_skip_reason(title, path))
+    language = chinese_romanizer.detect_language(title, excluded_from_japanese=excluded)
+    if language == "zh" and not any(_reviewed_title_spans(unicodedata.normalize("NFKC", title))):
+        return "zh"
+    return "skip" if excluded else "ja"
 
 
 def _has_unresolved_output(output: str, original: str) -> bool:
     if not output.strip():
         return True
-    protected_count = sum(end - start for start, end, _, _ in _masking_circle_spans(
-        unicodedata.normalize("NFKC", original)))
+    # Pinyin keeps the original width of marks like ﾟ, while Japanese text
+    # is normalized first. Compare faces on validation copies only, before
+    # counting word masks, since a face can itself contain a decorative 〇.
+    original = unicodedata.normalize("NFKC", original)
+    decorations = list(_decoration_spans(original))
+    if decorations:
+        output = unicodedata.normalize("NFKC", output)
+        for _, _, value, _ in decorations:
+            original = original.replace(value, " ", 1)
+            output = output.replace(value, " ", 1)
+    protected_count = sum(end - start for start, end, _, _ in _masking_circle_spans(original))
     if output.count("〇") == protected_count:
         output = output.replace("〇", "")
-    for _, _, value, _ in _decoration_spans(unicodedata.normalize("NFKC", original)):
-        output = output.replace(value, "", 1)
     # A ・ only survives inside an unread word; between words it is dropped.
     return has_japanese(output) or "・" in output
 
@@ -2135,9 +2558,10 @@ def to_romaji(text: str, *, use_overrides: bool = True,
     spans.extend(span for span in [*_masking_circle_spans(text), *_decoration_spans(text)]
                  if not any(start < span[1] and end > span[0] for start, end, _, _ in spans))
     if spans:
+        spans.sort()
         result = []
         offset = 0
-        for start, end, value, is_romaji in sorted(spans):
+        for start, end, value, is_romaji in spans:
             result.append(_romanize_fragment(text[offset:start], use_overrides=use_overrides,
                                              restore_loanwords=restore_loanwords,
                                              report=report, first=_no_word_yet(result)))
@@ -2156,7 +2580,7 @@ def to_romaji(text: str, *, use_overrides: bool = True,
         result.append(_romanize_fragment(text[offset:], use_overrides=use_overrides,
                                          restore_loanwords=restore_loanwords,
                                          report=report, first=_no_word_yet(result)))
-        return "".join(result)
+        return _join_title_parts(text, spans, result)
     return _japanese_text_to_romaji(text, use_overrides=use_overrides,
                                     restore_loanwords=restore_loanwords,
                                     report=report)
@@ -2221,6 +2645,25 @@ def _no_word_yet(parts: list[str]) -> bool:
     return not any(ch.isalnum() for part in parts for ch in part)
 
 
+def _join_title_parts(text: str, spans: list[tuple[int, int, str, bool]], parts: list[str]) -> str:
+    """Keep word breaks where the fragment parser dropped a middle dot.
+
+    Parts alternate between ordinary fragments and protected spans. A
+    dot-only fragment between two reviewed titles can render as empty.
+    Preserve all other adjacency, especially within masked words (ぬ〇).
+    """
+    result = parts[0]
+    for (start, end, _, _), protected, after in zip(spans, parts[1::2], parts[2::2]):
+        if (text[start - 1:start] == "・" and result[-1:].isalnum()
+                and protected[:1].isalnum()):
+            result += " "
+        result += protected
+        if text[end:end + 1] == "・" and result[-1:].isalnum() and after[:1].isalnum():
+            result += " "
+        result += after
+    return result
+
+
 def _romanize_fragment(text: str, *, use_overrides: bool = True,
                        restore_loanwords: bool = True,
                        report: list[dict] | None = None, first: bool = True) -> str:
@@ -2242,7 +2685,8 @@ def _romanize_alias_target(text: str, *, restore_loanwords: bool = True,
         return _TITLE_OVERRIDES[text]
     result = []
     offset = 0
-    for start, end, value, _ in sorted([*_masking_circle_spans(text), *_decoration_spans(text)]):
+    spans = sorted([*_masking_circle_spans(text), *_decoration_spans(text)])
+    for start, end, value, _ in spans:
         result.extend((_romanize_fragment(text[offset:start],
                                            restore_loanwords=restore_loanwords,
                                            report=report,
@@ -2250,7 +2694,7 @@ def _romanize_alias_target(text: str, *, restore_loanwords: bool = True,
         offset = end
     result.append(_romanize_fragment(text[offset:], restore_loanwords=restore_loanwords,
                                      report=report, first=first and _no_word_yet(result)))
-    return "".join(result)
+    return _join_title_parts(text, spans, result)
 
 
 _KANA_CHAR_RE = re.compile(f"[{_KANA_CHARS}]")
@@ -2448,6 +2892,7 @@ def set_titlesort(path: str, value: str, dry_run: bool = False) -> None:
 #   "skip_unchanged"   — romaji output is identical to the existing tag
 #   "skip_unresolved"  — output is empty or still contains Japanese/CJK text
 #   "skip_non_japanese" — Chinese-language evidence; leave the tags alone
+#   "skip_not_chinese"  — no confident Mandarin match in Chinese-only mode
 #   "skip_ambiguous_language" — legacy status, retained for report compatibility
 #   "error"            — exception while reading/writing
 #
@@ -2460,6 +2905,7 @@ def romanize_file(
     force_titlesort: bool = False,
     dry_run: bool = False,
     fallback_title: str | None = None,
+    chinese_only: bool = False,
 ) -> dict:
     """Romanise one music file's title into its titlesort tag.
 
@@ -2467,6 +2913,7 @@ def romanize_file(
         path:            Absolute path to the music file.
         force_titlesort: If True, overwrite an existing titlesort.
         dry_run:         If True, don't write anything to disk.
+        chinese_only:    Only process confidently identified Mandarin titles.
         fallback_title:  Used when the file has no title tag.  Pass the
                          wiki track title here when calling from the
                          tagger so we still get a result for files
@@ -2486,7 +2933,10 @@ def romanize_file(
         "review": [],
     }
 
-    if not is_ready():
+    if chinese_only and not chinese_romanizer.is_ready():
+        result["error"] = chinese_romanizer.get_install_hint()
+        return result
+    if not chinese_only and not is_ready():
         result["status"] = "error"
         result["error"] = "Romaniser not ready (MeCab/UniDic missing)"
         return result
@@ -2505,15 +2955,25 @@ def romanize_file(
             result["status"] = "skip_no_japanese"
             return result
 
-        language_skip = _language_skip_reason(title, path)
-        if language_skip:
-            result["status"] = language_skip
+        language = title_language(title, path)
+        if chinese_only:
+            if language != "zh":
+                result["status"] = "skip_not_chinese"
+                return result
+            try:
+                new_value = chinese_romanizer.to_pinyin(title, automatic=True)
+            except ValueError as exc:
+                result.update(status="skip_unresolved", review=[str(exc)])
+                return result
+        elif language != "ja":
+            # A later Japanese-only refresh must not replace a Pinyin key.
+            result["status"] = "skip_non_japanese"
             return result
-
-        explained = explain_romaji(title)
-        new_value = explained["romaji"]
+        else:
+            explained = explain_romaji(title)
+            new_value = explained["romaji"]
+            result["review"] = explained["review"]
         result["titlesort_new"] = new_value
-        result["review"] = explained["review"]
 
         # Preserve the attempted conversion for diagnostics, but never write
         # a partial Japanese/CJK result (even into an empty sort tag).
@@ -2558,6 +3018,7 @@ def romanize_files(
     log: callable = print,
     indent: str = "  ",
     is_locked: callable = None,
+    chinese_only: bool = False,
 ) -> dict:
     """Romanise titles for a list of pre-scanned files.
 
@@ -2586,7 +3047,11 @@ def romanize_files(
         "results": [],
     }
 
-    if not is_ready():
+    if chinese_only and not chinese_romanizer.is_ready():
+        log(chinese_romanizer.get_install_hint())
+        summary["errors"] = 1
+        return summary
+    if not chinese_only and not is_ready():
         log(f"{indent}Romaniser not ready: {get_install_hint()}")
         return summary
 
@@ -2612,6 +3077,7 @@ def romanize_files(
             force_titlesort=force_titlesort,
             dry_run=dry_run,
             fallback_title=fb,
+            chinese_only=chinese_only,
         )
         summary["results"].append((f, res))
 
@@ -2631,6 +3097,7 @@ def romanize_files(
             "skip_unchanged":   "[SKIP-OK]    ",
             "skip_unresolved":  "[UNRESOLVED] ",
             "skip_non_japanese": "[NON-JP]    ",
+            "skip_not_chinese": "[SKIP-ZH]   ",
             "skip_ambiguous_language": "[LANG-REVIEW] ",
             "skip_no_title":    "[NO-TITLE]   ",
             "error":            "[ERROR]      ",
@@ -2652,9 +3119,12 @@ def romanize_files(
                 summary["review"] += 1
         if status in ("romanized", "overwritten"):
             pass
+        elif status == "skip_not_chinese":
+            log(f"{indent}{prefix}{track_label}{display_title}  (no clear Chinese reading)")
+            summary["skipped"] += 1
         elif status == "skip_no_japanese":
             log(f"{indent}{prefix}{track_label}{display_title}  "
-                f"(no Japanese)")
+                + ("(no Han characters)" if chinese_only else "(no Japanese)"))
             summary["skipped"] += 1
         elif status == "skip_exists":
             log(f"{indent}{prefix}{track_label}{display_title}")
@@ -2673,7 +3143,10 @@ def romanize_files(
             summary["skipped"] += 1
         elif status == "skip_unresolved":
             log(f"{indent}{prefix}{track_label}{display_title}")
-            log(f"{indent}             incomplete = {res['titlesort_new']}")
+            if review and chinese_only:
+                log(f"{indent}             review: {review}")
+            else:
+                log(f"{indent}             incomplete = {res['titlesort_new']}")
             log(f"{indent}             titlesort preserved")
             summary["skipped"] += 1
         elif status == "skip_no_title":
@@ -2755,6 +3228,7 @@ def process_album_romanize(
     dry_run: bool = False,
     force_titlesort: bool = False,
     is_locked: callable = None,
+    chinese_only: bool = False,
 ) -> dict:
     """Romanise every applicable track in a single album folder.
 
@@ -2782,8 +3256,8 @@ def process_album_romanize(
             "error": "directory not found",
         }
 
-    if not is_ready():
-        print(get_install_hint())
+    if not (chinese_romanizer.is_ready() if chinese_only else is_ready()):
+        print(chinese_romanizer.get_install_hint() if chinese_only else get_install_hint())
         return {
             "album": os.path.basename(music_dir.rstrip(os.sep)),
             "tagged_dir": music_dir,
@@ -2824,6 +3298,7 @@ def process_album_romanize(
         dry_run=dry_run,
         force_titlesort=force_titlesort,
         is_locked=is_locked,
+        chinese_only=chinese_only,
     )
 
     print("-" * 60)

@@ -11,6 +11,45 @@ import unittest
 
 @unittest.skipUnless(importlib.util.find_spec("PyQt5"), "PyQt5 is optional")
 class GuiRegressionTests(unittest.TestCase):
+    def test_pinyin_only_install_routes_dry_run_to_mandarin(self):
+        self._run_gui_script(textwrap.dedent('''
+            import logging
+            from unittest.mock import patch
+            from PyQt5 import QtCore, QtWidgets
+            import gui
+
+            def exercise(app):
+                window = next(w for w in app.topLevelWidgets()
+                              if hasattr(w, "_wiki_tab"))
+                tab = window._romanize_tab
+                assert tab._chinese_only_cb.isChecked()
+                assert not tab._chinese_only_cb.isEnabled()
+                tab._table.setRowCount(1)
+                tab._table.setItem(0, 0, QtWidgets.QTableWidgetItem("Album"))
+                tab._dry_run_cb.setChecked(True)
+                with patch.object(QtCore.QThread, "start"), \\
+                        patch.object(gui.japanese_romanizer, "process_album_romanize",
+                                     return_value={}) as process:
+                    tab._start_romanizing()
+                    worker = tab._worker
+                    worker.all_done.disconnect()
+                    worker.album_done.disconnect()
+                    worker.run()
+                    assert process.call_args.kwargs["chinese_only"]
+                    assert process.call_args.kwargs["dry_run"]
+                    assert callable(process.call_args.kwargs["is_locked"])
+                return 0
+
+            with patch.object(gui, "_setup_gui_logging", return_value=(
+                logging.getLogger("gui-test"), None
+            )), patch.object(gui, "_refresh_auth_cookie", return_value=False), \\
+                    patch.object(gui, "ROMANIZER_AVAILABLE", False), \\
+                    patch.object(gui.japanese_romanizer.chinese_romanizer,
+                                 "is_ready", return_value=True), \\
+                    patch.object(QtWidgets.QApplication, "exec_", exercise):
+                gui.gui_main()
+        '''))
+
     def test_locked_changes_compose_with_tag_filter(self):
         script = textwrap.dedent('''
             import logging
