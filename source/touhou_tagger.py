@@ -60,6 +60,7 @@ from thwiki import (
     ThwikiCookieError,
 )
 from tag_io import (
+    locked_tags,
     set_grouping,
     clear_grouping,
     _get_existing_tag,
@@ -73,7 +74,6 @@ from tag_io import (
 )
 import touhoudb
 import availability
-import tag_locks
 from theme_mapping import (
     load_theme_mapping,
     translate_titles,
@@ -1832,7 +1832,12 @@ def tag_album_from_plan(plan: AlbumPlan, *, on_confirm=None) -> dict:
         # `album`, which is otherwise authoritative.  Narrowing the existing
         # per-tag gate is all it takes: every write decision below is already
         # spelled `<tag> in file_tags`.
-        locked_here = selected_tags & tag_locks.locked_tags(fpath)
+        try:
+            locked_here = selected_tags & locked_tags(fpath)
+        except Exception as exc:
+            print(f"  [LOCK-ERR]  {fname}  Cannot read TTLOCK: {exc}")
+            errors += 1
+            continue
         file_tags = selected_tags - locked_here
         # Keep pre-write values for comparisons involving paired fields.
         locked_existing = {
@@ -2434,6 +2439,7 @@ def tag_album_from_plan(plan: AlbumPlan, *, on_confirm=None) -> dict:
                     try:
                         preview = japanese_romanizer.romanize_file(
                             fpath, force_titlesort=force_titlesort, dry_run=True,
+                            preview_locked=True,
                             fallback_title=wiki_track["title"] if wiki_track else None,
                         )
                     except Exception as exc:

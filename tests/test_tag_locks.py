@@ -9,6 +9,7 @@ from tests import _support  # noqa: F401
 
 import availability
 import config_backup
+import embedded_locks
 import japanese_romanizer
 import tag_locks
 import touhou_tagger
@@ -219,6 +220,21 @@ class LockedTagWritePolicyTests(_LockStoreCase):
                 result = touhou_tagger.tag_album_from_plan(plan)
         return writes, groupings, result
 
+    def test_embedded_locks_win_over_legacy_on_wiki_run(self):
+        tag_locks.set_lock(TRACK, "album", True)
+        with patch.object(embedded_locks, "read", return_value={"grouping", "arranger"}):
+            writes, changes, result = self.run_tagging(
+                selected_tags=("grouping", "album", "arranger"), force_credits=True)
+        self.assertEqual(changes, [])
+        self.assertEqual(writes, [("album", "Correct Album Title")])
+        self.assertEqual(result["locked_skipped"], 2)
+
+    def test_unreadable_locks_stop_all_writes_for_that_file(self):
+        with patch.object(embedded_locks, "read", side_effect=ValueError("Invalid TTLOCK")):
+            writes, groupings, result = self.run_tagging()
+        self.assertEqual((writes, groupings), ([], []))
+        self.assertEqual(result["errors"], 1)
+
     def test_a_locked_album_survives_the_always_overwrite_policy(self):
         # `album` normally overwrites on mismatch — the wiki is authoritative.
         writes, _g, result = self.run_tagging(
@@ -397,7 +413,7 @@ class LockedTagWritePolicyTests(_LockStoreCase):
 
 
 class RomaniserLockPredicateTests(unittest.TestCase):
-    """The romaniser takes locks by injection so its CLI stays lock-free."""
+    """The GUI injects legacy locks alongside the standalone embedded check."""
 
     FILES = [{"path": TRACK, "filename": "01 Song.flac",
               "disc": 1, "number": 1}]

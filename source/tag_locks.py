@@ -11,8 +11,8 @@ so an unknown or future name is inert rather than an error, and the file needs
 no migration when the editable-tag vocabulary grows.  Validating against
 :data:`tag_io.EDITABLE_TAGS` would drag mutagen into a configuration leaf.
 
-Locks are path-keyed, so renaming or moving a file orphans its locks — the same
-accepted limitation :mod:`availability` and :mod:`album_overrides` have.
+This store is the path-based fallback. Audio-aware callers give embedded
+TTLOCK metadata priority, including an explicit unlock after a move.
 """
 from __future__ import annotations
 
@@ -146,6 +146,27 @@ def set_locks(items: Iterable[tuple[str, str]], flag: bool) -> bool:
     if changed:
         _save()
     return changed
+
+
+def mirror_locks(updates: dict[str, frozenset[str]], known: Iterable[str]) -> None:
+    """Mirror successfully saved file locks in one batch, keeping unknown names."""
+    _ensure_loaded()
+    assert _state is not None
+    known = frozenset(known)
+    changed = False
+    for path, names in updates.items():
+        key = availability._norm(path)
+        old = _state.get(key, frozenset())
+        new = old.difference(known) | names
+        if new == old:
+            continue
+        if new:
+            _state[key] = new
+        else:
+            _state.pop(key, None)
+        changed = True
+    if changed:
+        _save()
 
 
 def set_lock(path: str, tag: str, flag: bool) -> bool:

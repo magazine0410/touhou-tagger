@@ -10,13 +10,16 @@ import re
 
 import mutagen
 from mutagen.id3 import (
-    ID3, TIT1, TIT2, TSOT, TXXX, TDRC, TCON, TALB, TPE1, TPE2, TSOP, TSO2,
+    ID3, TIT1, TXXX, TCON, Frames,
     ID3NoHeaderError,
 )
 from mutagen.mp4 import MP4
 from mutagen.flac import FLAC
 from mutagen.oggvorbis import OggVorbis
 from mutagen.oggopus import OggOpus
+
+import embedded_locks
+import tag_locks
 
 
 # ---------------------------------------------------------------------------
@@ -438,73 +441,71 @@ def clear_grouping(filepath: str, dry_run: bool = False) -> None:
             f.save()
 
 
+def locked_tags(path: str) -> frozenset[str]:
+    """Embedded metadata wins, including an explicit empty lock set."""
+    locks = embedded_locks.read(path)
+    return tag_locks.locked_tags(path) if locks is None else locks
+
+
+def _stage_value(tags, tag_name: str, value: str | None) -> bool:
+    """Stage a single text field on an open native container. None deletes."""
+    if isinstance(tags, ID3):
+        key = _TAG_MAP_ID3.get(tag_name)
+    elif isinstance(tags, MP4):
+        key = _TAG_MAP_M4A.get(tag_name)
+    else:
+        key = tag_name
+    if not key:
+        return False
+    if value is None:
+        if key not in tags:
+            return False
+        del tags[key]
+    elif isinstance(tags, ID3):
+        if key.startswith("TXXX:"):
+            tags.add(TXXX(encoding=3, desc=key[5:], text=[value]))
+        else:
+            tags.add(Frames[key](encoding=3, text=[value]))
+    elif isinstance(tags, MP4) and key.startswith("----:"):
+        tags[key] = [value.encode("utf-8")]
+    else:
+        tags[key] = [value]
+    return True
+
+
+def save_manual_edit(path: str, tag: str, value: str | None = None, *,
+                     locked: bool = True) -> frozenset[str]:
+    """Save a Tag Edit cell and its locks together. None is a padlock click,
+    an empty string clears the cell. Mirror the returned locks after success.
+    """
+    if tag not in EDITABLE_TAGS:
+        raise ValueError(f"Unknown editable field: {tag}")
+    tags = embedded_locks.load(path)
+    current = embedded_locks.extract(tags)
+    if current is None:
+        current = tag_locks.locked_tags(path).intersection(EDITABLE_TAGS)
+    updated = current | {tag} if locked else current - {tag}
+    if value is not None:
+        if not _stage_value(tags, tag, value or None) and value:
+            raise ValueError(f"No native mapping for {tag}")
+    embedded_locks.put(tags, updated)
+    tags.save(path)
+    return updated
+
+
 def _set_tag(
     filepath: str,
     tag_name: str,
     value: str,
     dry_run: bool = False,
 ) -> None:
-    """
-    Write a single tag value to a file.
-
-    ``tag_name`` is the Vorbis comment name; it is translated to the
-    appropriate frame/atom key for MP3 and M4A.
-    """
-    if dry_run:
+    """Write a single tag using its native frame, atom or comment name."""
+    if dry_run or os.path.splitext(filepath)[1].lower() not in (
+            ".mp3", ".flac", ".ogg", ".opus", ".m4a"):
         return
-
-    ext = os.path.splitext(filepath)[1].lower()
-    if ext == ".mp3":
-        try:
-            tags = ID3(filepath)
-        except ID3NoHeaderError:
-            tags = ID3()
-        frame_id = _TAG_MAP_ID3.get(tag_name)
-        if not frame_id:
-            return
-        if frame_id.startswith("TXXX:"):
-            desc = frame_id[5:]
-            tags.add(TXXX(encoding=3, desc=desc, text=[value]))
-        elif frame_id == "TIT1":
-            tags.add(TIT1(encoding=3, text=[value]))
-        elif frame_id == "TIT2":
-            tags.add(TIT2(encoding=3, text=[value]))
-        elif frame_id == "TSOT":
-            tags.add(TSOT(encoding=3, text=[value]))
-        elif frame_id == "TDRC":
-            tags.add(TDRC(encoding=3, text=[value]))
-        elif frame_id == "TCON":
-            tags.add(TCON(encoding=3, text=[value]))
-        elif frame_id == "TALB":
-            tags.add(TALB(encoding=3, text=[value]))
-        elif frame_id == "TPE1":
-            tags.add(TPE1(encoding=3, text=[value]))
-        elif frame_id == "TSOP":
-            tags.add(TSOP(encoding=3, text=[value]))
-        elif frame_id == "TPE2":
-            tags.add(TPE2(encoding=3, text=[value]))
-        elif frame_id == "TSO2":
-            tags.add(TSO2(encoding=3, text=[value]))
+    tags = embedded_locks.load(filepath)
+    if _stage_value(tags, tag_name, value):
         tags.save(filepath)
-    elif ext in (".flac", ".ogg", ".opus"):
-        if ext == ".flac":
-            f = FLAC(filepath)
-        elif ext == ".ogg":
-            f = OggVorbis(filepath)
-        else:
-            f = OggOpus(filepath)
-        f[tag_name] = value
-        f.save()
-    elif ext == ".m4a":
-        f = MP4(filepath)
-        key = _TAG_MAP_M4A.get(tag_name)
-        if not key:
-            return
-        if key.startswith("----:"):
-            f[key] = [value.encode("utf-8")]
-        else:
-            f[key] = [value]
-        f.save()
 
 
 def read_genres(filepath: str) -> list[str]:
@@ -604,54 +605,14 @@ def _delete_tag(
     tell "there was nothing to remove" from "the removal did not happen",
     or it reports a cleared tag that is still on disk.
     """
-    ext = os.path.splitext(filepath)[1].lower()
-    if ext == ".mp3":
-        try:
-            tags = ID3(filepath)
-        except ID3NoHeaderError:
-            return False
-        frame_id = _TAG_MAP_ID3.get(tag_name)
-        if not frame_id:
-            return False
-        removed = False
-        if frame_id.startswith("TXXX:"):
-            desc = frame_id[5:]
-            for frame in list(tags.getall("TXXX")):
-                if frame.desc == desc:
-                    if not dry_run:
-                        tags.delall(f"TXXX:{desc}")
-                    removed = True
-                    break
-        elif frame_id in tags:
-            if not dry_run:
-                del tags[frame_id]
-            removed = True
-        if removed and not dry_run:
-            tags.save(filepath)
-        return removed
-    elif ext in (".flac", ".ogg", ".opus"):
-        if ext == ".flac":
-            f = FLAC(filepath)
-        elif ext == ".ogg":
-            f = OggVorbis(filepath)
-        else:
-            f = OggOpus(filepath)
-        if tag_name in f:
-            if not dry_run:
-                del f[tag_name]
-                f.save()
-            return True
+    if os.path.splitext(filepath)[1].lower() not in (
+            ".mp3", ".flac", ".ogg", ".opus", ".m4a"):
         return False
-    elif ext == ".m4a":
-        f = MP4(filepath)
-        key = _TAG_MAP_M4A.get(tag_name)
-        if key and key in f:
-            if not dry_run:
-                del f[key]
-                f.save()
-            return True
-        return False
-    return False
+    tags = embedded_locks.load(filepath)
+    removed = _stage_value(tags, tag_name, None)
+    if removed and not dry_run:
+        tags.save(filepath)
+    return removed
 
 
 # ---------------------------------------------------------------------------

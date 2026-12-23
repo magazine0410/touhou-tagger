@@ -47,7 +47,8 @@ from tag_io import (
     read_all_tags,
     read_genres,
     _set_tag,
-    _delete_tag,
+    locked_tags,
+    save_manual_edit,
 )
 from theme_mapping import normalize
 # GENRE_TRANSLATIONS-derived vocabulary for the "Skip genre-tagged on add"
@@ -3687,6 +3688,7 @@ def gui_main() -> None:
                 return
             written = 0          # rows applied
             files_written = 0    # files actually touched
+            protected = 0
             romanized = 0
             errors: list[str] = []
             role = self._disc_data_role
@@ -3702,13 +3704,20 @@ def gui_main() -> None:
                         paths = self._resolve_action_paths(a)
                         if not paths:
                             raise RuntimeError("no local files found")
+                        skipped = False
                         for path in paths:
+                            locks = locked_tags(path)
+                            if tag in locks:
+                                protected += 1
+                                skipped = True
+                                continue
                             _set_tag(path, tag, value, dry_run=False)
-                            if tag == "date" and a.get("also_year"):
+                            if tag == "date" and a.get("also_year") and "year" not in locks:
                                 _set_tag(path, "year", value[:4],
                                          dry_run=False)
                             files_written += 1
-                            if (a.get("romanize") and ROMANIZER_AVAILABLE
+                            if (a.get("romanize") and "titlesort" not in locks
+                                    and ROMANIZER_AVAILABLE
                                     and japanese_romanizer is not None):
                                 rm = japanese_romanizer.romanize_file(
                                     path, force_titlesort=True, dry_run=False,
@@ -3716,6 +3725,8 @@ def gui_main() -> None:
                                 if rm.get("status") in (
                                         "romanized", "overwritten"):
                                     romanized += 1
+                        if skipped:
+                            continue
                         written += 1
                         # Reflect the applied change and stop it being reapplied.
                         a["current"] = value
@@ -3743,6 +3754,8 @@ def gui_main() -> None:
             src_name = self._src_display(source)
             msg = (f"Set {written} tag(s) from {src_name} "
                    f"({files_written} file(s) written).")
+            if protected:
+                msg += f"  Skipped {protected} locked target(s)."
             if ROMANIZER_AVAILABLE and romanized:
                 msg += f"  Re-romanised {romanized} titlesort tag(s)."
             if errors:
@@ -4497,9 +4510,18 @@ def gui_main() -> None:
                 return
             filepath, tag_name = key
             locked = tag_name in self._locks.get(filepath, frozenset())
-            tag_locks.set_lock(filepath, tag_name, not locked)
-            self._locks[filepath] = tag_locks.locked_tags(filepath)
-            self.viewport().update(self.visualRect(index))
+            if _refuse_if_writing(self, "change a tag lock"):
+                return
+            _write_guard.acquire(_TAG_EDIT_WRITER)
+            try:
+                updated = save_manual_edit(filepath, tag_name, locked=not locked)
+                self._locks[filepath] = updated
+                tag_locks.mirror_locks({filepath: updated}, EDITABLE_TAGS)
+            except Exception as exc:
+                QtWidgets.QMessageBox.warning(self, "Cannot change tag lock", str(exc))
+            finally:
+                _write_guard.release(_TAG_EDIT_WRITER)
+            self.viewport().update()
 
         def viewportEvent(self, event: QtCore.QEvent) -> bool:
             if event.type() == QtCore.QEvent.ToolTip:
@@ -4696,6 +4718,14 @@ def gui_main() -> None:
             """True when there are edits not yet written to disk."""
             return bool(self._dirty)
 
+        def _load_locks(self, filepath: str) -> frozenset[str]:
+            try:
+                return locked_tags(filepath)
+            except Exception as exc:
+                # The writers also refuse unrecognised or unreadable locks.
+                logger.warning("Cannot read TTLOCK for %s: %s", filepath, exc)
+                return frozenset(EDITABLE_TAGS)
+
         def reload_locks(self) -> None:
             """Re-read every queued file's locks and repaint the padlocks.
 
@@ -4703,7 +4733,7 @@ def gui_main() -> None:
             wholesale; the in-table snapshot would otherwise stay stale.
             """
             for filepath in list(self._locks):
-                self._locks[filepath] = tag_locks.locked_tags(filepath)
+                self._locks[filepath] = self._load_locks(filepath)
             self._table.viewport().update()
 
         # --- Drag & drop ---
@@ -4888,7 +4918,7 @@ def gui_main() -> None:
                 cell = QtWidgets.QTableWidgetItem(value)
                 self._table.setItem(row, i + 1, cell)
                 self._original_values[(filepath, tag_name)] = value
-            self._locks[filepath] = tag_locks.locked_tags(filepath)
+            self._locks[filepath] = self._load_locks(filepath)
 
         def _find_header_row(self, album_key: str) -> int | None:
             """Row of the header for *album_key*, or None when absent."""
@@ -5173,50 +5203,32 @@ def gui_main() -> None:
 
             errors: list[str] = []
             saved = 0
-            # Every cell that reaches disk is locked, so the Wiki Tagger never
-            # undoes a hand edit.  Collected from successful writes only — a
-            # failed write must not leave a lock behind — and applied in one
-            # batch so the lock store is saved once.
-            to_lock: list[tuple[str, str]] = []
-            for filepath, tag_name in list(self._dirty):
-                row = self._find_row_for_filepath(filepath)
-                if row is None:
-                    # The row went away (removed from the queue) — there is
-                    # no edit left to write, so drop it rather than leaving
-                    # a pending change Save can never resolve.
-                    self._dirty.discard((filepath, tag_name))
-                    continue
-                col = EDITABLE_TAGS.index(tag_name) + 1
-                cell = self._table.item(row, col)
-                value = cell.text().strip() if cell else ""
-
-                try:
-                    if value:
-                        _set_tag(filepath, tag_name, value)
-                    else:
-                        _delete_tag(filepath, tag_name)
-                    self._original_values[
-                        (filepath, tag_name)
-                    ] = value
-                    to_lock.append((filepath, tag_name))
-                    # Only a write that reached disk stops being pending.
-                    # Clearing the whole dirty set would drop the failures
-                    # too: Save could no longer retry them, and the
-                    # close-time warning would no longer mention them.
+            # Save the field and its TTLOCK together. Only successful cells
+            # leave the retry queue or contribute to the path-based mirror.
+            updates = {}
+            try:
+                for filepath, tag_name in list(self._dirty):
+                    row = self._find_row_for_filepath(filepath)
+                    if row is None:
+                        self._dirty.discard((filepath, tag_name))
+                        continue
+                    col = EDITABLE_TAGS.index(tag_name) + 1
+                    cell = self._table.item(row, col)
+                    value = cell.text().strip() if cell else ""
+                    try:
+                        updates[filepath] = save_manual_edit(filepath, tag_name, value)
+                    except Exception as exc:
+                        errors.append(f"{os.path.basename(filepath)} [{tag_name}]: {exc}")
+                        continue
+                    self._original_values[(filepath, tag_name)] = value
                     self._dirty.discard((filepath, tag_name))
                     saved += 1
-                except Exception as e:
-                    errors.append(
-                        f"{os.path.basename(filepath)} "
-                        f"[{tag_name}]: {e}"
-                    )
-            _write_guard.release(_TAG_EDIT_WRITER)
-
-            if to_lock:
-                tag_locks.set_locks(to_lock, True)
-                for filepath in {fp for fp, _ in to_lock}:
-                    self._locks[filepath] = tag_locks.locked_tags(filepath)
-                self._table.viewport().update()
+                if updates:
+                    self._locks.update(updates)
+                    tag_locks.mirror_locks(updates, EDITABLE_TAGS)
+                    self._table.viewport().update()
+            finally:
+                _write_guard.release(_TAG_EDIT_WRITER)
 
             self._update_status()
 
@@ -5224,9 +5236,9 @@ def gui_main() -> None:
                 f"Saved {saved} tag "
                 f"change{'s' if saved != 1 else ''}."
             )
-            if to_lock:
+            if saved:
                 msg += (
-                    f"\n\nLocked {len(to_lock)} tag(s) against the Wiki "
+                    f"\n\nLocked {saved} tag(s) against the Wiki "
                     f"Tagger.  Click a padlock to unlock one."
                 )
             if errors:

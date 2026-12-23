@@ -16,7 +16,7 @@ Designed to:
 By default, the romaniser will NOT overwrite an existing ``titlesort``
 tag — it shows what is currently there and what would be written, and
 skips.  Pass ``--force-titlesort`` (CLI) or tick "Force overwrite" (GUI)
-to replace existing values.
+to replace existing values unless TTLOCK protects the sort key.
 
 Dependencies (required):
     pip install --user mecab-python3 unidic mutagen
@@ -59,12 +59,10 @@ import sys
 import unicodedata
 
 import chinese_romanizer
+import embedded_locks
 import mutagen
-from mutagen.id3 import ID3, TSOT, ID3NoHeaderError
+from mutagen.id3 import ID3, TSOT
 from mutagen.mp4 import MP4
-from mutagen.flac import FLAC
-from mutagen.oggvorbis import OggVorbis
-from mutagen.oggopus import OggOpus
 
 __all__ = [
     # Public API
@@ -2852,32 +2850,19 @@ def set_titlesort(path: str, value: str, dry_run: bool = False) -> None:
     if dry_run:
         return
 
-    ext = os.path.splitext(path)[1].lower()
-    if ext == ".mp3":
-        try:
-            tags = ID3(path)
-        except ID3NoHeaderError:
-            tags = ID3()
+    # Recheck on the actual container being written, including direct API
+    # calls and locks added between title analysis and this save.
+    tags = embedded_locks.load(path)
+    if "titlesort" in (embedded_locks.extract(tags) or ()):
+        raise PermissionError("TTLOCK protects titlesort")
+    if isinstance(tags, ID3):
         tags["TSOT"] = TSOT(encoding=3, text=value)
-        tags.save(path)
-    elif ext == ".flac":
-        f = FLAC(path)
-        f["titlesort"] = value
-        f.save()
-    elif ext == ".ogg":
-        f = OggVorbis(path)
-        f["titlesort"] = value
-        f.save()
-    elif ext == ".opus":
-        f = OggOpus(path)
-        f["titlesort"] = value
-        f.save()
-    elif ext == ".m4a":
-        f = MP4(path)
-        f["sonm"] = [value]
-        f.save()
+    elif isinstance(tags, MP4):
+        tags["sonm"] = [value]
     else:
-        raise ValueError(f"Unsupported file extension: {ext}")
+        tags["titlesort"] = value
+    tags.save(path)
+
 
 # ---------------------------------------------------------------------------
 # Per-file romanisation
@@ -2887,6 +2872,7 @@ def set_titlesort(path: str, value: str, dry_run: bool = False) -> None:
 #   "overwritten"      — replaced (or would replace) existing titlesort
 #                        because force_titlesort=True
 #   "skip_no_japanese" — title contains no Japanese characters
+#   "skip_locked"      — embedded TTLOCK protects titlesort
 #   "skip_exists"      — titlesort already set; not forcing
 #   "skip_no_title"    — file has no title tag (and no fallback supplied)
 #   "skip_unchanged"   — romaji output is identical to the existing tag
@@ -2906,11 +2892,14 @@ def romanize_file(
     dry_run: bool = False,
     fallback_title: str | None = None,
     chinese_only: bool = False,
+    preview_locked: bool = False,
 ) -> dict:
     """Romanise one music file's title into its titlesort tag.
 
     Args:
         path:            Absolute path to the music file.
+        preview_locked:  Show the blocked change in a Wiki Tagger dry run.
+                         Has no effect when writing.
         force_titlesort: If True, overwrite an existing titlesort.
         dry_run:         If True, don't write anything to disk.
         chinese_only:    Only process confidently identified Mandarin titles.
@@ -2942,6 +2931,10 @@ def romanize_file(
         return result
 
     try:
+        if not (dry_run and preview_locked):
+            if "titlesort" in (embedded_locks.read(path) or ()):
+                result["status"] = "skip_locked"
+                return result
         title = read_title(path) or fallback_title
         existing = read_titlesort(path)
         result["title"] = title
@@ -3028,8 +3021,8 @@ def romanize_files(
 
     ``is_locked`` is an optional ``(path) -> bool`` predicate so the GUI can
     honour the user's manual titlesort locks without this module importing the
-    configuration layer.  A locked file counts as ``skipped``; the CLI passes
-    nothing and stays lock-free.
+    configuration layer. Embedded locks also apply without a predicate,
+    including in the standalone CLI.
 
     Returns a summary dict: {romanized, overwritten, skipped, errors,
     no_title, review, results}.  ``review`` counts written values whose
@@ -3064,7 +3057,14 @@ def romanize_files(
             current_disc = f.get("disc")
             log(f"{indent}── Disc {current_disc} ──")
 
-        if is_locked is not None and is_locked(f["path"]):
+        try:
+            legacy_lock = (is_locked is not None and is_locked(f["path"])
+                           and embedded_locks.read(f["path"]) is None)
+        except Exception as exc:
+            log(f"{indent}[ERROR] {f['path']}  Cannot read TTLOCK: {exc}")
+            summary["errors"] += 1
+            continue
+        if legacy_lock:
             log(f"{indent}[LOCKED]     "
                 f"{f.get('filename', f['path'])}  "
                 f"titlesort locked by hand")
@@ -3093,6 +3093,7 @@ def romanize_files(
             "romanized":        "[ROMANIZE]   ",
             "overwritten":      "[OVERWRITE]  ",
             "skip_no_japanese": "[SKIP-NJP]   ",
+            "skip_locked":      "[LOCKED]     ",
             "skip_exists":      "[SKIP-EX]    ",
             "skip_unchanged":   "[SKIP-OK]    ",
             "skip_unresolved":  "[UNRESOLVED] ",
@@ -3119,6 +3120,9 @@ def romanize_files(
                 summary["review"] += 1
         if status in ("romanized", "overwritten"):
             pass
+        elif status == "skip_locked":
+            log(f"{indent}{prefix}{display_title}  titlesort locked by hand")
+            summary["skipped"] += 1
         elif status == "skip_not_chinese":
             log(f"{indent}{prefix}{track_label}{display_title}  (no clear Chinese reading)")
             summary["skipped"] += 1
@@ -3353,7 +3357,7 @@ def main() -> None:
     parser.add_argument(
         "--force-titlesort",
         action="store_true",
-        help="Overwrite existing titlesort tags.",
+        help="Overwrite unlocked titlesort tags.",
     )
     args = parser.parse_args()
 

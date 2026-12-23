@@ -43,7 +43,7 @@ dependencies; for them, check [Installing](#installing) and [DEPENDENCIES.md](do
 
 - usable with CLI and GUI
 - supports MP3, FLAC, Ogg Vorbis, Opus, and M4A
-- basic tag editing capability for small, manual fixes for specific tags
+- manual tag editing with [tag locks](#tag-locks) that follow a file when you move or rename it
 - statistics to view details related to your collection
 - automatic romanization of Japanese titles (into the `titlesort` tag field, original title fields are left intact), plus a specific romanization tab
 - optional Mandarin Pinyin sort keys for Chinese titles in the Romanise tab
@@ -210,6 +210,42 @@ release. Tick **Force overwrite staff tags** in the sidebar (or pass
 `--force-credits` on the CLI) to make the wiki authoritative for those three
 tags. A credit the wiki already agrees with is still skipped, and a role the
 wiki has no credit for is left alone — forcing overwrites, it never clears.
+
+### Tag locks
+
+Saving a change in **Tag Edit** automatically locks that field on that track.
+Click the padlock in a cell to lock or unlock it without changing its value.
+You can still edit a locked field by hand. The Wiki Tagger, the **Romanise**
+tab and the standalone romaniser all respect embedded locks, even with
+`--force-credits` or `--force-titlesort`.
+
+Touhou Tagger stores the locks in a single `TTLOCK` field inside each
+MP3, FLAC, Ogg Vorbis, Opus or M4A file. The locks travel with the file
+when you move, rename or copy it. Other editors can still change the tags,
+so keep `TTLOCK` intact if you want to preserve the locks.
+
+The letters are **case-sensitive**. Combine them without spaces or separators.
+For example, `TTLOCK=Tt` locks both the title and its sort key, while
+`TTLOCK=tap` locks only the three sort keys.
+
+| Code | Tag | Code | Tag |
+|:----:|-----|:----:|-----|
+| `T` | `title` | `t` | `titlesort` |
+| `A` | `artist` | `a` | `artistsort` |
+| `P` | `albumartist` | `p` | `albumartistsort` |
+| `B` | `album` | `G` | `grouping` |
+| `R` | `arranger` | `V` | `vocalist` |
+| `L` | `lyricist` | `C` | `catalognumber` |
+| `D` | `date` | `Y` | `year` |
+
+If a file has no `TTLOCK` field, the GUI and Wiki Tagger CLI check
+`tag_locks.json` for locks saved under its current path. The standalone
+`japanese_romanizer.py` CLI reads only embedded locks. Embed older locks
+before moving a file or running the standalone romaniser on it.
+
+A valid `TTLOCK` value takes precedence over the path entry. To unlock
+every field in an external editor, set `TTLOCK=0`. Deleting the field
+can reactivate older locks.
 
 ## Current known limitations
 

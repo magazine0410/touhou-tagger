@@ -50,6 +50,107 @@ class GuiRegressionTests(unittest.TestCase):
                 gui.gui_main()
         '''))
 
+    def test_tag_edit_padlocks_persist_after_rename_and_retry_failed_cells(self):
+        self._run_gui_script(textwrap.dedent('''
+            import logging
+            import os
+            from pathlib import Path
+            from unittest.mock import patch
+            from PyQt5 import QtCore, QtWidgets
+            from mutagen.id3 import ID3
+            import gui
+            import tag_locks
+            import embedded_locks
+
+            def exercise(app):
+                window = next(w for w in app.topLevelWidgets()
+                              if hasattr(w, "_tag_edit_tab"))
+                tab = window._tag_edit_tab
+                table = tab._table
+                root = Path(os.environ["TOUHOU_TAGGER_CONFIG_DIR"])
+                path = root / "song.mp3"
+                path.touch()
+                tab._insert_track_row(0, dict(path=str(path), filename=path.name), False)
+                col = gui.EDITABLE_TAGS.index("artistsort") + 1
+                idx = table.model().index(0, col)
+                table.item(0, col).setText("Artist")
+                assert (str(path), "artistsort") in tab._dirty
+                with patch.object(ID3, "save", side_effect=OSError("disk full")):
+                    tab._save_changes()
+                    assert tab.has_unsaved_changes()
+                    assert not table.is_locked_cell(idx)
+                    assert not tag_locks.locked_files()
+                tab._save_changes()
+                assert not tab.has_unsaved_changes()
+                assert table.is_locked_cell(idx)
+                assert ID3(path)["TXXX:TTLOCK"].text == ["a"]
+                assert tag_locks.is_locked(str(path), "artistsort")
+                table.toggle_lock(idx)
+                assert not table.is_locked_cell(idx)
+                assert not tag_locks.locked_files()
+                assert ID3(path)["TXXX:TTLOCK"].text == ["0"]
+                table.toggle_lock(idx)
+                moved = path.rename(root / "moved.mp3")
+                tab._insert_track_row(1, dict(path=str(moved), filename=moved.name), False)
+                moved_idx = table.model().index(1, col)
+                assert table.is_locked_cell(moved_idx)
+                assert not tag_locks.is_locked(str(moved), "artistsort")
+                with patch.object(ID3, "save", side_effect=OSError("disk full")):
+                    table.toggle_lock(moved_idx)
+                assert table.is_locked_cell(moved_idx)
+                assert embedded_locks.read(moved) == {"artistsort"}
+                table.toggle_lock(moved_idx)
+                assert embedded_locks.read(moved) == set()
+                return 0
+
+            with patch.object(gui, "_setup_gui_logging", return_value=(
+                    logging.getLogger("gui-test"), None)), \\
+                    patch.object(gui, "_refresh_auth_cookie", return_value=False), \\
+                    patch.object(QtWidgets.QMessageBox, "information"), \\
+                    patch.object(QtWidgets.QMessageBox, "warning"), \\
+                    patch.object(QtWidgets.QApplication, "exec_", exercise):
+                gui.gui_main()
+        '''))
+
+    def test_changes_actions_honour_title_and_derived_locks(self):
+        self._run_gui_script(textwrap.dedent('''
+            import logging
+            from unittest.mock import patch
+            from PyQt5 import QtCore, QtWidgets
+            import gui
+
+            def exercise(app):
+                window = next(w for w in app.topLevelWidgets()
+                              if hasattr(w, "_wiki_tab"))
+                wiki = window._wiki_tab
+                wiki._disc_data_role = QtCore.Qt.UserRole + 1
+                def correct(tag):
+                    entry = dict(tag=tag, path="track.mp3", wiki="2026", current="2025",
+                                 also_year=tag == "date", romanize=tag == "title")
+                    wiki._overwrite_entries([(QtWidgets.QTreeWidgetItem(), entry)], "wiki")
+                with patch.object(gui, "locked_tags", return_value={"title"}) as read, \\
+                        patch.object(gui, "_set_tag") as write, \\
+                        patch.object(gui.japanese_romanizer, "romanize_file") as romanize, \\
+                        patch.object(gui, "ROMANIZER_AVAILABLE", True), \\
+                        patch.object(QtWidgets.QMessageBox, "exec_", return_value=0):
+                    correct("title")
+                    write.assert_not_called()
+                    read.return_value = {"titlesort", "year"}
+                    correct("title")
+                    write.assert_called_once_with("track.mp3", "title", "2026", dry_run=False)
+                    romanize.assert_not_called()
+                    write.reset_mock()
+                    correct("date")
+                    write.assert_called_once_with("track.mp3", "date", "2026", dry_run=False)
+                return 0
+
+            with patch.object(gui, "_setup_gui_logging", return_value=(
+                    logging.getLogger("gui-test"), None)), \\
+                    patch.object(gui, "_refresh_auth_cookie", return_value=False), \\
+                    patch.object(QtWidgets.QApplication, "exec_", exercise):
+                gui.gui_main()
+        '''))
+
     def test_locked_changes_compose_with_tag_filter(self):
         script = textwrap.dedent('''
             import logging
